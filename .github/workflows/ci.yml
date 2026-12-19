@@ -16,25 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Lin
+      - name: Install Lin (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          case "${{ runner.os }}" in
-            Linux)   ASSET="lin-linux-x86_64.tar.gz" ;;
-            macOS)   ASSET="lin-macos-arm64.tar.gz" ;;
-            Windows) ASSET="lin-windows-x86_64.zip" ;;
-          esac
-          URL="https://github.com/linlang-dev/lin/releases/latest/download/${ASSET}"
-          mkdir -p "$HOME/.lin/bin"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            curl -fsSL "$URL" -o lin.zip
-            unzip -q lin.zip -d "$HOME/.lin/bin"
-          else
-            curl -fsSL "$URL" | tar -xz -C "$HOME/.lin/bin"
-            chmod +x "$HOME/.lin/bin/lin"
-          fi
+          LIN_NO_MODIFY_PATH=1 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
 
       - name: Format check
         run: lin fmt --check
