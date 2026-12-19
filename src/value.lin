@@ -1,0 +1,209 @@
+//! RESP2 and RESP3 value representation and typed extraction helpers.
+
+import std.strings
+
+/// A key-value pair inside a RESP3 Map (`%`) or Attribute (`|`).
+pub struct MapEntry {
+	pub key: ^Value
+	pub value: ^Value
+}
+
+/// A RESP2 / RESP3 protocol value covering all wire types:
+/// SimpleString (`+`), SimpleError (`-`), Integer (`:`), BulkString (`$`),
+/// Array (`*`), Null (`_`/`$-1`/`*-1`), Boolean (`#`), Double (`,`),
+/// BigNumber (`(`), BulkError (`!`), VerbatimString (`=`), Map (`%`),
+/// Set (`~`), Push (`>`), and Attribute (`|`).
+pub enum Value {
+	SimpleString(String)
+	SimpleError(String)
+	Integer(I64)
+	BulkString(String)
+	Array(List[^Value])
+	Null
+	Boolean(Bool)
+	Double(F64)
+	BigNumber(String)
+	BulkError(String)
+	VerbatimString {
+		encoding: String
+		data: String
+	}
+	Map(List[MapEntry])
+	Set(List[^Value])
+	Push(List[^Value])
+	Attribute(List[MapEntry])
+}
+
+def Value {
+	/// Returns `true` if this value is `.Null`.
+	pub fun IsNull(self) -> Bool {
+		match self {
+			.Null => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if this value is a `.SimpleError` or `.BulkError`.
+
+	pub fun IsError(self) -> Bool {
+		match self {
+			.SimpleError(_) => true
+			.BulkError(_) => true
+			_ => false
+		}
+	}
+
+	/// Converts a `.SimpleError` or `.BulkError` into a `.Server` `RedisError`, or returns `.None`.
+
+	pub fun IntoError(self) -> ?RedisError {
+		match self {
+			.SimpleError(msg) => .Some(RedisError.FromServerMessage(msg))
+			.BulkError(msg) => .Some(RedisError.FromServerMessage(msg))
+			_ => .None
+		}
+	}
+
+	/// Extracts a string from `.SimpleString`, `.BulkString`, `.VerbatimString`, or `.BigNumber`.
+
+	pub fun AsString(self) -> ?String {
+		match self {
+			.SimpleString(s) => .Some(s)
+			.BulkString(s) => .Some(s)
+			.VerbatimString{ encoding: _; data: d } => .Some(d)
+			.BigNumber(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts an `I64` from `.Integer`, or parses `.SimpleString` / `.BulkString` / `.BigNumber`.
+
+	pub fun AsInt(self) -> ?I64 {
+		match self {
+			.Integer(n) => .Some(n)
+			.SimpleString(s) => I64.Parse(s)
+			.BulkString(s) => I64.Parse(s)
+			.BigNumber(s) => I64.Parse(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts a `Bool` from `.Boolean` or `.Integer` (`0` is `false`, non-zero is `true`).
+
+	pub fun AsBool(self) -> ?Bool {
+		match self {
+			.Boolean(b) => .Some(b)
+			.Integer(n) => .Some(n != 0)
+			_ => .None
+		}
+	}
+
+	/// Extracts an `F64` from `.Double`, `.Integer`, or parses `.SimpleString` / `.BulkString`.
+
+	pub fun AsFloat(self) -> ?F64 {
+		match self {
+			.Double(f) => .Some(f)
+			.Integer(n) => .Some(n as F64)
+			.SimpleString(s) => ParseRespDouble(s)
+			.BulkString(s) => ParseRespDouble(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts the element list from `.Array`, `.Set`, or `.Push`.
+
+	pub fun AsArray(self) -> ?List[^Value] {
+		match self {
+			.Array(items) => .Some(items)
+			.Set(items) => .Some(items)
+			.Push(items) => .Some(items)
+			_ => .None
+		}
+	}
+
+	/// Extracts the key-value entries from `.Map` or `.Attribute`.
+
+	pub fun AsMap(self) -> ?List[MapEntry] {
+		match self {
+			.Map(entries) => .Some(entries)
+			.Attribute(entries) => .Some(entries)
+			_ => .None
+		}
+	}
+
+	/// Returns the human-readable RESP type name for diagnostics.
+
+	pub fun TypeName(self) -> String {
+		match self {
+			.SimpleString(_) => "SimpleString"
+			.SimpleError(_) => "SimpleError"
+			.Integer(_) => "Integer"
+			.BulkString(_) => "BulkString"
+			.Array(_) => "Array"
+			.Null => "Null"
+			.Boolean(_) => "Boolean"
+			.Double(_) => "Double"
+			.BigNumber(_) => "BigNumber"
+			.BulkError(_) => "BulkError"
+			.VerbatimString{ encoding: _; data: _ } => "VerbatimString"
+			.Map(_) => "Map"
+			.Set(_) => "Set"
+			.Push(_) => "Push"
+			.Attribute(_) => "Attribute"
+		}
+	}
+}
+
+def Value: ToString {
+	/// Formats this RESP value in a readable debug representation.
+	pub fun ToString(self) -> String {
+		match self {
+			.SimpleString(s) => s
+			.SimpleError(s) => "ERR: " + s
+			.Integer(n) => n.ToString()
+			.BulkString(s) => s
+			.Array(items) => FormatValueList("[", "]", items)
+			.Null => "(nil)"
+			.Boolean(b) => b.ToString()
+			.Double(f) => FormatRespDouble(f)
+			.BigNumber(s) => s
+			.BulkError(s) => "ERR: " + s
+			.VerbatimString{ encoding: enc; data: d } => enc + ":" + d
+			.Map(entries) => FormatMapEntries("{", "}", entries)
+			.Set(items) => FormatValueList("~[", "]", items)
+			.Push(items) => FormatValueList(">[", "]", items)
+			.Attribute(entries) => FormatMapEntries("|{", "}", entries)
+		}
+	}
+}
+
+fun FormatValueList(open: String, close: String, items: List[^Value]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(open)
+	var i = 0
+	for i < items.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(items[i].ToString())
+		i += 1
+	}
+	sb.Append(close)
+	sb.Build()
+}
+
+fun FormatMapEntries(open: String, close: String, entries: List[MapEntry]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(open)
+	var i = 0
+	for i < entries.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(entries[i].key.ToString())
+		sb.Append(": ")
+		sb.Append(entries[i].value.ToString())
+		i += 1
+	}
+	sb.Append(close)
+	sb.Build()
+}

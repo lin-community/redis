@@ -1,0 +1,723 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.strings
+import std.testing
+
+struct MockServerState {
+	kv: Map[String, String]
+	ttls: Map[String, I64]
+	hashes: Map[String, Map[String, String]]
+	lists: Map[String, List[String]]
+	db: I64
+	authed: Bool
+	requirePass: String
+	resp3: Bool
+}
+
+def MockServerState {
+	/// In-memory mock Redis server handler for offline end-to-end TCP tests.
+
+	fun New(requirePass: String) -> MockServerState {
+		MockServerState{
+			kv: [:]
+			ttls: [:]
+			hashes: [:]
+			lists: [:]
+			db: 0
+			authed: requirePass.Len() == 0
+			requirePass: requirePass
+			resp3: false
+		}
+	}
+
+	fun HandleCommand(var self, args: List[String]) -> ^Value {
+		if args.Len() == 0 { return box Value.SimpleError("ERR empty command") }
+		let cmd = args[0].ToUpper()
+
+		if cmd == "HELLO" {
+			if args.Len() >= 2 {
+				let ver = I64.Parse(args[1]) ?? 2
+				if ver == 3 {
+					self.resp3 = true
+				} else {
+					self.resp3 = false
+				}
+			}
+			if args.Len() >= 5 && args[2].ToUpper() == "AUTH" {
+				if self.requirePass.Len() > 0 && args[4] != self.requirePass {
+					return box Value.SimpleError("WRONGPASS invalid username-password pair")
+				}
+				self.authed = true
+			}
+			let entries: List[MapEntry] = [MapEntry{
+				key: box Value.BulkString("server")
+				value: box Value.BulkString("mock-redis")
+			}, MapEntry{
+				key: box Value.BulkString("proto")
+				value: box Value.Integer(if self.resp3 { 3 } else { 2 })
+			}]
+			return box Value.Map(entries)
+		}
+
+		if cmd == "AUTH" {
+			let pass = if args.Len() == 2 {
+				args[1]
+			} else if args.Len() >= 3 {
+				args[2]
+			} else {
+				""
+			}
+			if self.requirePass.Len() > 0 && pass != self.requirePass {
+				return box Value.SimpleError("WRONGPASS invalid password")
+			}
+			self.authed = true
+			return box Value.SimpleString("OK")
+		}
+
+		if !self.authed { return box Value.BulkError("NOAUTH Authentication required") }
+
+		if cmd == "SELECT" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			self.db = I64.Parse(args[1]) ?? 0
+			return box Value.SimpleString("OK")
+		}
+
+		if cmd == "PING" {
+			if args.Len() >= 2 { return box Value.BulkString(args[1]) }
+			return box Value.SimpleString("PONG")
+		}
+
+		if cmd == "SET" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			let val = args[2]
+			var nx = false
+			var xx = false
+			var ttl: ?I64 = .None
+			var keepTtl = false
+			var i = 3
+			for i < args.Len() {
+				let opt = args[i].ToUpper()
+				if opt == "NX" {
+					nx = true
+				} else if opt == "XX" {
+					xx = true
+				} else if opt == "KEEPTTL" {
+					keepTtl = true
+				} else if opt == "EX" && i + 1 < args.Len() {
+					ttl = I64.Parse(args[i + 1])
+					i += 1
+				} else if opt == "PX" && i + 1 < args.Len() {
+					let ms = I64.Parse(args[i + 1]) ?? 0
+					ttl = .Some(ms / 1000)
+					i += 1
+				}
+				i += 1
+			}
+			let exists = self.kv.Has(key)
+			if nx && exists { return box Value.Null }
+			if xx && !exists { return box Value.Null }
+			self.kv.Set(key, val)
+			if let .Some(sec) = ttl {
+				self.ttls.Set(key, sec)
+			} else if !keepTtl {
+				_ = self.ttls.Delete(key)
+			}
+			return box Value.SimpleString("OK")
+		}
+
+		if cmd == "GET" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.kv.Get(args[1]) {
+				.Some(v) => return box Value.BulkString(v)
+				.None => return box Value.Null
+			}
+		}
+
+		if cmd == "DEL" {
+			var removed: I64 = 0
+			var i = 1
+			for i < args.Len() {
+				let k = args[i]
+				if self.kv.Delete(k) {
+					removed += 1
+				}
+				if self.hashes.Delete(k) {
+					removed += 1
+				}
+				if self.lists.Delete(k) {
+					removed += 1
+				}
+				_ = self.ttls.Delete(k)
+				i += 1
+			}
+			return box Value.Integer(removed)
+		}
+
+		if cmd == "EXPIRE" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			if !self.kv.Has(key) { return box Value.Integer(0) }
+			self.ttls.Set(key, I64.Parse(args[2]) ?? 0)
+			return box Value.Integer(1)
+		}
+
+		if cmd == "TTL" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			if !self.kv.Has(key) { return box Value.Integer(-2) }
+			match self.ttls.Get(key) {
+				.Some(sec) => return box Value.Integer(sec)
+				.None => return box Value.Integer(-1)
+			}
+		}
+
+		if cmd == "EXISTS" {
+			var count: I64 = 0
+			var i = 1
+			for i < args.Len() {
+				if self.kv.Has(args[i]) || self.hashes.Has(args[i]) || self.lists.Has(args[i]) {
+					count += 1
+				}
+				i += 1
+			}
+			return box Value.Integer(count)
+		}
+
+		if cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			let cur = match self.kv.Get(key) {
+				.Some(s) => match I64.Parse(s) {
+					.Some(n) => n
+					.None => return box Value.SimpleError("ERR value is not an integer or out of range")
+				}
+				.None => 0
+			}
+			let delta = if cmd == "INCR" {
+				1
+			} else if cmd == "DECR" {
+				-1
+			} else if cmd == "INCRBY" {
+				I64.Parse(args[2]) ?? 0
+			} else {
+				0 - (I64.Parse(args[2]) ?? 0)
+			}
+			let next = cur + delta
+			self.kv.Set(key, next.ToString())
+			return box Value.Integer(next)
+		}
+
+		if cmd == "HSET" {
+			if args.Len() < 4 || (args.Len() - 2) % 2 != 0 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			let h: Map[String, String] = match self.hashes.Get(key) {
+				.Some(existing) => existing
+				.None => {
+					let created: Map[String, String] = [:]
+					self.hashes.Set(key, created)
+					created
+				}
+			}
+			var added: I64 = 0
+			var i = 2
+			for i < args.Len() {
+				let f = args[i]
+				let v = args[i + 1]
+				if !h.Has(f) {
+					added += 1
+				}
+				h.Set(f, v)
+				i += 2
+			}
+			return box Value.Integer(added)
+		}
+
+		if cmd == "HGET" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.hashes.Get(args[1]) {
+				.Some(h) => match h.Get(args[2]) {
+					.Some(v) => return box Value.BulkString(v)
+					.None => return box Value.Null
+				}
+				.None => return box Value.Null
+			}
+		}
+
+		if cmd == "HDEL" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.hashes.Get(args[1]) {
+				.Some(h) => {
+					var removed: I64 = 0
+					var i = 2
+					for i < args.Len() {
+						if h.Delete(args[i]) {
+							removed += 1
+						}
+						i += 1
+					}
+					return box Value.Integer(removed)
+				}
+				.None => return box Value.Integer(0)
+			}
+		}
+
+		if cmd == "HGETALL" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.hashes.Get(args[1]) {
+				.Some(h) => {
+					if self.resp3 {
+						let entries: List[MapEntry] = []
+						for k, v in h {
+							entries.Push(MapEntry{ key: box Value.BulkString(k); value: box Value.BulkString(v) })
+						}
+						return box Value.Map(entries)
+					}
+					let flat: List[^Value] = []
+					for k, v in h {
+						flat.Push(box Value.BulkString(k))
+						flat.Push(box Value.BulkString(v))
+					}
+					return box Value.Array(flat)
+				}
+				.None => {
+					if self.resp3 { return box Value.Map([]) }
+					return box Value.Array([])
+				}
+			}
+		}
+
+		if cmd == "LPUSH" || cmd == "RPUSH" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			let key = args[1]
+			let lst: List[String] = match self.lists.Get(key) {
+				.Some(existing) => existing
+				.None => {
+					let created: List[String] = []
+					self.lists.Set(key, created)
+					created
+				}
+			}
+			var i = 2
+			for i < args.Len() {
+				if cmd == "RPUSH" {
+					lst.Push(args[i])
+				} else {
+					let next: List[String] = [args[i]]
+					var j = 0
+					for j < lst.Len() {
+						next.Push(lst[j])
+						j += 1
+					}
+					lst.Clear()
+					var k = 0
+					for k < next.Len() {
+						lst.Push(next[k])
+						k += 1
+					}
+				}
+				i += 1
+			}
+			return box Value.Integer(lst.Len())
+		}
+
+		if cmd == "LPOP" || cmd == "RPOP" {
+			if args.Len() < 2 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.lists.Get(args[1]) {
+				.Some(lst) => {
+					if lst.Len() == 0 { return box Value.Null }
+					if cmd == "RPOP" { return box Value.BulkString(lst.Pop()) }
+					let head = lst[0]
+					let rest: List[String] = []
+					var i = 1
+					for i < lst.Len() {
+						rest.Push(lst[i])
+						i += 1
+					}
+					lst.Clear()
+					var j = 0
+					for j < rest.Len() {
+						lst.Push(rest[j])
+						j += 1
+					}
+					return box Value.BulkString(head)
+				}
+				.None => return box Value.Null
+			}
+		}
+
+		if cmd == "LRANGE" {
+			if args.Len() < 4 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			match self.lists.Get(args[1]) {
+				.Some(lst) => {
+					let n = lst.Len()
+					var start = I64.Parse(args[2]) ?? 0
+					var stop = I64.Parse(args[3]) ?? -1
+					if start < 0 {
+						start = n + start
+					}
+					if stop < 0 {
+						stop = n + stop
+					}
+					if start < 0 {
+						start = 0
+					}
+					if stop >= n {
+						stop = n - 1
+					}
+					let out: List[^Value] = []
+					var i = start
+					for i <= stop && i < n {
+						out.Push(box Value.BulkString(lst[i]))
+						i += 1
+					}
+					return box Value.Array(out)
+				}
+				.None => return box Value.Array([])
+			}
+		}
+
+		if cmd == "PUBLISH" {
+			if args.Len() < 3 {
+				return box Value.SimpleError("ERR wrong number of arguments")
+			}
+			return box Value.Integer(2)
+		}
+
+		if cmd == "ATTRTEST" {
+			// Handled specially by the connection loop to prepend a RESP3 Attribute frame.
+			return box Value.SimpleString("WITHATTR")
+		}
+
+		box Value.SimpleError("ERR unknown command '" + cmd + "'")
+	}
+}
+
+fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
+	defer {
+		conn.Close()
+	}
+	var state = MockServerState.New(requirePass)
+	var dec = Decoder.New()
+	for true {
+		let chunk = match conn.Recv(4096) {
+			.Ok(s) => s
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 { break }
+		dec.FeedString(chunk)
+		for true {
+			let frame = match dec.DecodeNext() {
+				.Ok(opt) => match opt {
+					.Some(v) => v
+					.None => break
+				}
+				.Err(_) => return
+			}
+			let args: List[String] = []
+			if let .Some(items) = frame.AsArray() {
+				var i = 0
+				for i < items.Len() {
+					args.Push(items[i].AsString() ?? "")
+					i += 1
+				}
+			}
+			let reply = state.HandleCommand(args)
+			let wire = if args.Len() > 0 && args[0].ToUpper() == "ATTRTEST" {
+				let attr = box Value.Attribute([MapEntry{ key: box Value.BulkString("ttl"); value: box Value.Integer(10) }])
+				Encode(attr) + Encode(reply)
+			} else {
+				Encode(reply)
+			}
+			match conn.Send(wire) {
+				.Ok(_) => {}
+				.Err(_) => return
+			}
+		}
+	}
+}
+
+@Test
+fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockConnection(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		client.Close()
+	}
+	client.SetReadTimeoutMs(3000)
+	client.SetWriteTimeoutMs(3000)
+
+	// PING
+	t.Equal(client.Ping().Ok() ?? "", "PONG")
+	t.Equal(client.PingMsg("hello").Ok() ?? "", "hello")
+
+	// SET / GET / SetEx / SetWithOptions
+	t.Assert(match client.Get("missing") {
+		.Ok(.None) => true
+		_ => false
+	})
+	match client.Set("k1", "v1") {
+		.Ok(_) => {}
+		.Err(e) => t.Error(e.ToString())
+	}
+	t.Equal((client.Get("k1").Ok() ?? .None) ?? "", "v1")
+
+	match client.SetEx("k2", "v2", 120) {
+		.Ok(_) => {}
+		.Err(e) => t.Error(e.ToString())
+	}
+	t.Equal(client.Ttl("k2").Ok() ?? 0, 120)
+
+	var nxOpts = SetOptions.WithEx(60)
+	nxOpts.nx = true
+	t.Equal(client.SetWithOptions("k1", "other", nxOpts).Ok() ?? true, false)
+	t.Equal(client.SetWithOptions("k3", "v3", nxOpts).Ok() ?? false, true)
+
+	var xxOpts = SetOptions.WithPx(30000)
+	xxOpts.xx = true
+	t.Equal(client.SetWithOptions("k3", "v3-updated", xxOpts).Ok() ?? false, true)
+	t.Equal((client.Get("k3").Ok() ?? .None) ?? "", "v3-updated")
+	t.Equal(client.Ttl("k3").Ok() ?? 0, 30)
+
+	// EXPIRE / EXISTS / DEL
+	t.Equal(client.Expire("k1", 45).Ok() ?? false, true)
+	t.Equal(client.Ttl("k1").Ok() ?? 0, 45)
+	t.Equal(client.Exists(["k1", "k2", "nope"]).Ok() ?? 0, 2)
+	t.Equal(client.ExistsKey("k1").Ok() ?? false, true)
+	t.Equal(client.Del(["k2", "k3"]).Ok() ?? 0, 2)
+	t.Equal(client.DelKey("k1").Ok() ?? 0, 1)
+	t.Equal(client.ExistsKey("k1").Ok() ?? true, false)
+	t.Equal(client.Ttl("k1").Ok() ?? 0, -2)
+
+	// INCR / INCRBY / DECR / DECRBY
+	t.Equal(client.Incr("counter").Ok() ?? 0, 1)
+	t.Equal(client.IncrBy("counter", 9).Ok() ?? 0, 10)
+	t.Equal(client.Decr("counter").Ok() ?? 0, 9)
+	t.Equal(client.DecrBy("counter", 4).Ok() ?? 0, 5)
+
+	// Hash commands (RESP2 flat array HGETALL)
+	t.Equal(client.HSet("user:1", "name", "alice").Ok() ?? 0, 1)
+	let extra: Map[String, String] = [:]
+	extra.Set("role", "admin")
+	extra.Set("lang", "lin")
+	t.Equal(client.HSetMany("user:1", extra).Ok() ?? 0, 2)
+	t.Equal((client.HGet("user:1", "name").Ok() ?? .None) ?? "", "alice")
+	t.Assert(match client.HGet("user:1", "absent") {
+		.Ok(.None) => true
+		_ => false
+	})
+	let allHash = match client.HGetAll("user:1") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(allHash.Len(), 3)
+	t.Equal(allHash.Get("role") ?? "", "admin")
+	t.Equal(client.HDel("user:1", ["role", "absent"]).Ok() ?? 0, 1)
+
+	// List commands
+	t.Equal(client.RPush("q", ["b", "c"]).Ok() ?? 0, 2)
+	t.Equal(client.LPush("q", ["a"]).Ok() ?? 0, 3)
+	let items = match client.LRange("q", 0, -1) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(items.Len(), 3)
+	t.Equal(items[0], "a")
+	t.Equal(items[1], "b")
+	t.Equal(items[2], "c")
+	t.Equal((client.LPop("q").Ok() ?? .None) ?? "", "a")
+	t.Equal((client.RPop("q").Ok() ?? .None) ?? "", "c")
+
+	// PUBLISH
+	t.Equal(client.Publish("events", "deploy").Ok() ?? 0, 2)
+
+	// Pipeline (including server error inside pipeline)
+	let pipeReplies = match client.Pipeline([Command.New("PING"), Command.New("SET").Arg("pk").Arg("pv"), Command.New("GET").Arg("pk"), Command.New("NOSUCHCMD")]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pipeReplies.Len(), 4)
+	t.Equal(pipeReplies[0].AsString() ?? "", "PONG")
+	t.Equal(pipeReplies[1].AsString() ?? "", "OK")
+	t.Equal(pipeReplies[2].AsString() ?? "", "pv")
+	t.Assert(pipeReplies[3].IsError())
+
+	// Server error via Do
+	match client.Do(["NOSUCHCMD"]) {
+		.Ok(_) => t.Error("expected server error")
+		.Err(e) => {
+			t.Assert(e.kind == .Server)
+			t.Equal(e.code, "ERR")
+		}
+	}
+
+	// RESP3 Attribute frame skipping
+	let attrReply = match client.Do(["ATTRTEST"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(attrReply.AsString() ?? "", "WITHATTR")
+
+	// Close & closed-client guard
+	client.Close()
+	t.Assert(client.IsClosed())
+	match client.Ping() {
+		.Ok(_) => t.Error("expected Closed error")
+		.Err(e) => t.Assert(e.kind == .Closed)
+	}
+
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockConnection(var c, "s3cr3t")
+		}
+		true
+	}
+
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.username = "default"
+	opts.password = "s3cr3t"
+	opts.db = 2
+	opts.protocol = 3
+	opts.readTimeoutMs = 3000
+
+	var client = match Client.ConnectWithOptions(opts) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect RESP3 failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		client.Close()
+	}
+	t.Equal(client.Protocol(), 3)
+
+	// HGETALL in RESP3 returns a native RESP3 Map
+	t.Equal(client.HSet("profile", "city", "shanghai").Ok() ?? 0, 1)
+	let profile = match client.HGetAll("profile") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(profile.Get("city") ?? "", "shanghai")
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientArgumentValidation(t: ^testing.Test) {
+	var badPort = Options.Default()
+	badPort.port = 0
+	match Client.ConnectWithOptions(badPort) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Error("expected InvalidArgument")
+		}
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+
+	var badProto = Options.Default()
+	badProto.protocol = 4
+	match Client.ConnectWithOptions(badProto) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Error("expected InvalidArgument")
+		}
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+}

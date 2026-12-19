@@ -1,0 +1,105 @@
+//! Structured error types for the Redis RESP codec and client.
+
+/// Classification of a Redis client or RESP protocol error.
+pub enum ErrorKind {
+	Io
+	Protocol
+	Incomplete
+	Server
+	TypeMismatch
+	Closed
+	InvalidArgument
+}
+
+def ErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Io => "io"
+			.Protocol => "protocol"
+			.Incomplete => "incomplete"
+			.Server => "server"
+			.TypeMismatch => "type mismatch"
+			.Closed => "closed"
+			.InvalidArgument => "invalid argument"
+		}
+	}
+}
+
+/// Structured error returned by RESP codec operations and Redis client commands.
+pub struct RedisError {
+	pub kind: ErrorKind
+	pub message: String
+	pub code: String
+}
+
+def RedisError {
+	/// Creates a `RedisError` with an explicit `kind`, `code`, and `message`.
+	pub fun New(kind: ErrorKind, code: String, message: String) -> RedisError {
+		RedisError{ kind: kind; message: message; code: code }
+	}
+
+	/// Creates an I/O error.
+
+	pub fun Io(message: String) -> RedisError {
+		RedisError{ kind: .Io; message: message; code: "" }
+	}
+
+	/// Creates a RESP protocol error.
+
+	pub fun Protocol(message: String) -> RedisError {
+		RedisError{ kind: .Protocol; message: message; code: "" }
+	}
+
+	/// Creates an incomplete-frame / unexpected-EOF error.
+
+	pub fun Incomplete(message: String) -> RedisError {
+		RedisError{ kind: .Incomplete; message: message; code: "" }
+	}
+
+	/// Creates a Redis server error by splitting the leading error code token (e.g. `ERR`, `WRONGTYPE`).
+
+	pub fun FromServerMessage(raw: String) -> RedisError {
+		var sp = -1
+		var i = 0
+		for i < raw.Len() {
+			let b = raw.ByteAt(i)
+			if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+				sp = i
+				break
+			}
+			i += 1
+		}
+		if sp > 0 {
+			let code = raw.Slice(0, sp)
+			return RedisError{ kind: .Server; message: raw; code: code }
+		}
+		RedisError{ kind: .Server; message: raw; code: raw }
+	}
+
+	/// Creates a type mismatch error when a command reply does not match the expected RESP type.
+
+	pub fun TypeMismatch(message: String) -> RedisError {
+		RedisError{ kind: .TypeMismatch; message: message; code: "" }
+	}
+
+	/// Creates an error indicating the connection has been closed.
+
+	pub fun Closed(message: String) -> RedisError {
+		RedisError{ kind: .Closed; message: message; code: "" }
+	}
+
+	/// Creates an invalid-argument error.
+
+	pub fun InvalidArgument(message: String) -> RedisError {
+		RedisError{ kind: .InvalidArgument; message: message; code: "" }
+	}
+}
+
+def RedisError: ToString {
+	/// Formats this error with its kind prefix and message.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "redis(" + self.kind.ToString() + ")" }
+		"redis(" + self.kind.ToString() + "): " + self.message
+	}
+}

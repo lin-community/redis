@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ runner.os }}" in
+            Linux)   ASSET="lin-linux-x86_64.tar.gz" ;;
+            macOS)   ASSET="lin-macos-arm64.tar.gz" ;;
+            Windows) ASSET="lin-windows-x86_64.zip" ;;
+          esac
+          URL="https://github.com/linlang-dev/lin/releases/latest/download/${ASSET}"
+          mkdir -p "$HOME/.lin/bin"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            curl -fsSL "$URL" -o lin.zip
+            unzip -q lin.zip -d "$HOME/.lin/bin"
+          else
+            curl -fsSL "$URL" | tar -xz -C "$HOME/.lin/bin"
+            chmod +x "$HOME/.lin/bin/lin"
+          fi
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Format check
+        run: lin fmt --check
+
+      - name: Static check
+        run: lin check --deny-warnings
+
+      - name: Run tests
+        run: lin test

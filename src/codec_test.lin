@@ -1,0 +1,469 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.bytes
+import std.testing
+
+@Test
+fun TestResp2BasicDecodeAndEncode(t: ^testing.Test) {
+	// Simple String
+	let ss = match Decode("+OK\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ss.AsString() ?? "", "OK")
+	t.Equal(ss.TypeName(), "SimpleString")
+	t.Equal(Encode(ss), "+OK\r\n")
+
+	// Simple Error
+	let se = match Decode("-ERR unknown command 'FOO'\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(se.IsError())
+	match se.IntoError() {
+		.Some(err) => {
+			t.Assert(err.kind == .Server)
+			t.Equal(err.code, "ERR")
+			t.Equal(err.message, "ERR unknown command 'FOO'")
+		}
+		.None => t.Error("expected server error")
+	}
+	t.Equal(Encode(se), "-ERR unknown command 'FOO'\r\n")
+
+	// Integers: 0, positive, negative, I64 extremes
+	for raw in [":0\r\n", ":42\r\n", ":-1000\r\n", ":9223372036854775807\r\n", ":-9223372036854775808\r\n"] {
+		let iv = match Decode(raw) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("failed on " + raw + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(Encode(iv), raw)
+	}
+
+	// Bulk String (normal, empty, binary-safe with CRLF and NUL)
+	let bs = match Decode("$5\r\nhello\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bs.AsString() ?? "", "hello")
+	t.Equal(Encode(bs), "$5\r\nhello\r\n")
+
+	let emptyBs = match Decode("$0\r\n\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(emptyBs.AsString() ?? "x", "")
+	t.Equal(Encode(emptyBs), "$0\r\n\r\n")
+
+	let binPayload = "a\r\nb\0c"
+	let binWire = Encode(box Value.BulkString(binPayload))
+	t.Equal(binWire, "$6\r\na\r\nb\0c\r\n")
+	let binDecoded = match Decode(binWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(binDecoded.AsString() ?? "", binPayload)
+
+	// RESP2 Null Bulk String and Null Array
+	let nullBulk = match Decode("$-1\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(nullBulk.IsNull())
+
+	let nullArr = match Decode("*-1\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Assert(nullArr.IsNull())
+
+	// Nested Array
+	let arrWire = "*3\r\n$3\r\nfoo\r\n:7\r\n*2\r\n+bar\r\n$-1\r\n"
+	let arr = match Decode(arrWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match arr.AsArray() {
+		.Some(items) => {
+			t.Equal(items.Len(), 3)
+			t.Equal(items[0].AsString() ?? "", "foo")
+			t.Equal(items[1].AsInt() ?? 0, 7)
+			match items[2].AsArray() {
+				.Some(inner) => {
+					t.Equal(inner.Len(), 2)
+					t.Equal(inner[0].AsString() ?? "", "bar")
+					t.Assert(inner[1].IsNull())
+				}
+				.None => t.Error("expected inner array")
+			}
+		}
+		.None => t.Error("expected array")
+	}
+}
+
+@Test
+fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
+	// Null
+	let n = match Decode("_\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(n.IsNull())
+	t.Equal(Encode(n), "_\r\n")
+
+	// Booleans
+	let bt = match Decode("#t\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bt.AsBool() ?? false, true)
+	t.Equal(Encode(bt), "#t\r\n")
+
+	let bf = match Decode("#f\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(bf.AsBool() ?? true, false)
+	t.Equal(Encode(bf), "#f\r\n")
+
+	// Doubles (normal, scientific, inf, -inf, nan)
+	let d1 = match Decode(",3.14159\r\n") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let f1 = d1.AsFloat() ?? 0.0
+	t.Assert(f1 > 3.1415 && f1 < 3.1417)
+
+	let dSci = match Decode(",-1.5e2\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(dSci.AsFloat() ?? 0.0, -150.0)
+
+	let dInf = match Decode(",inf\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(Encode(dInf), ",inf\r\n")
+
+	let dNegInf = match Decode(",-inf\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(Encode(dNegInf), ",-inf\r\n")
+
+	let dNan = match Decode(",nan\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let fnan = dNan.AsFloat() ?? 0.0
+	t.Assert(fnan != fnan)
+	t.Equal(Encode(dNan), ",nan\r\n")
+
+	// BigNumber
+	let bnWire = "(3492890328409238509324850943850943825024385\r\n"
+	let bn = match Decode(bnWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bn.AsString() ?? "", "3492890328409238509324850943850943825024385")
+	t.Equal(Encode(bn), bnWire)
+
+	let bnNeg = match Decode("(-999999999999999999999999999\r\n") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Equal(bnNeg.AsString() ?? "", "-999999999999999999999999999")
+
+	// Bulk Error
+	let beWire = "!21\r\nSYNTAX invalid syntax\r\n"
+	let be = match Decode(beWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(be.IsError())
+	match be.IntoError() {
+		.Some(err) => {
+			t.Equal(err.code, "SYNTAX")
+			t.Equal(err.message, "SYNTAX invalid syntax")
+		}
+		.None => t.Error("expected bulk error")
+	}
+	t.Equal(Encode(be), beWire)
+
+	// Verbatim String
+	let vsWire = "=15\r\ntxt:Some string\r\n"
+	let vs = match Decode(vsWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match *vs {
+		.VerbatimString{ encoding: enc; data: d } => {
+			t.Equal(enc, "txt")
+			t.Equal(d, "Some string")
+		}
+		_ => t.Error("expected VerbatimString")
+	}
+	t.Equal(Encode(vs), vsWire)
+
+	// Map
+	let mapWire = "%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n"
+	let mv = match Decode(mapWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match mv.AsMap() {
+		.Some(entries) => {
+			t.Equal(entries.Len(), 2)
+			t.Equal(entries[0].key.AsString() ?? "", "first")
+			t.Equal(entries[0].value.AsInt() ?? 0, 1)
+			t.Equal(entries[1].key.AsString() ?? "", "second")
+			t.Equal(entries[1].value.AsInt() ?? 0, 2)
+		}
+		.None => t.Error("expected Map")
+	}
+	t.Equal(Encode(mv), mapWire)
+
+	// Set
+	let setWire = "~3\r\n+orange\r\n+apple\r\n#t\r\n"
+	let sv = match Decode(setWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(sv.TypeName(), "Set")
+	t.Equal(Encode(sv), setWire)
+
+	// Push
+	let pushWire = ">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n"
+	let pv = match Decode(pushWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pv.TypeName(), "Push")
+	t.Equal(Encode(pv), pushWire)
+
+	// Attribute
+	let attrWire = "|1\r\n+key-popularity\r\n%1\r\n$1\r\na\r\n,0.5\r\n"
+	let av = match Decode(attrWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(av.TypeName(), "Attribute")
+	t.Equal(Encode(av), attrWire)
+}
+
+@Test
+fun TestStreamingDecoderByteByByteAndPipelined(t: ^testing.Test) {
+	// Complex nested RESP3 message fed 1 byte at a time
+	let frame1 = "%2\r\n$4\r\nmeta\r\n*2\r\n=8\r\ntxt:hi\r\n\r\n#t\r\n$4\r\nnums\r\n~2\r\n:10\r\n,2.5\r\n"
+	let frame2 = "+PONG\r\n"
+	let combined = frame1 + frame2
+
+	var dec = Decoder.New()
+	let decoded: List[^Value] = []
+	var i = 0
+	for i < combined.Len() {
+		dec.FeedString(combined.Slice(i, i + 1))
+		match dec.DecodeNext() {
+			.Ok(opt) => {
+				if let .Some(v) = opt {
+					decoded.Push(v)
+				}
+			}
+			.Err(e) => {
+				t.Fail("unexpected error at byte " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Equal(decoded.Len(), 2)
+	t.Equal(dec.Buffered(), 0)
+	t.Equal(decoded[0].TypeName(), "Map")
+	t.Equal(decoded[1].AsString() ?? "", "PONG")
+
+	// DecodeAll on pipelined buffer
+	let all = match DecodeAll("+A\r\n:123\r\n$3\r\nxyz\r\n_\r\n") {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(all.Len(), 4)
+	t.Equal(all[0].AsString() ?? "", "A")
+	t.Equal(all[1].AsInt() ?? 0, 123)
+	t.Equal(all[2].AsString() ?? "", "xyz")
+	t.Assert(all[3].IsNull())
+}
+
+@Test
+fun TestDecodeFromReaderAndCompaction(t: ^testing.Test) {
+	var buf = bytes.Buffer.FromString("+ONE\r\n:2\r\n$5\r\nTHREE\r\n")
+	var dec = Decoder.New()
+
+	let r1 = dec.DecodeFromReader[bytes.Buffer](var buf)
+	let v1 = match r1 {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let r2 = dec.DecodeFromReader[bytes.Buffer](var buf)
+	let v2 = match r2 {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let r3 = dec.DecodeFromReader[bytes.Buffer](var buf)
+	let v3 = match r3 {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(v1.AsString() ?? "", "ONE")
+	t.Equal(v2.AsInt() ?? 0, 2)
+	t.Equal(v3.AsString() ?? "", "THREE")
+
+	// Next read hits EOF -> Incomplete
+	match dec.DecodeFromReader[bytes.Buffer](var buf) {
+		.Ok(_) => t.Error("expected EOF incomplete error")
+		.Err(e) => t.Assert(e.kind == .Incomplete)
+	}
+}
+
+@Test
+fun TestCommandBuilderAndEncodeCommand(t: ^testing.Test) {
+	let cmd = Command.New("SET").Arg("mykey").Arg("myval").Arg("EX").ArgI64(60)
+	t.Equal(cmd.Len(), 5)
+	t.Equal(cmd.Encode(), "*5\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$5\r\nmyval\r\n$2\r\nEX\r\n$2\r\n60\r\n")
+
+	let cmd2 = Command.FromArgs(["DEL"]).Args(["k1", "k2"])
+	t.Equal(cmd2.Encode(), "*3\r\n$3\r\nDEL\r\n$2\r\nk1\r\n$2\r\nk2\r\n")
+
+	let cmd3 = Command.New("ZADD").Arg("scores").ArgF64(1.5).Arg("alice").ArgBool(true)
+	t.Equal(cmd3.Len(), 5)
+	t.Equal(cmd3.args[4], "1")
+}
+
+@Test
+fun TestDecoderProtocolAndIncompleteErrors(t: ^testing.Test) {
+	// Incomplete frames
+	for raw in ["", "+OK", "+OK\r", "$5\r\nhel", "$5\r\nhello\r", "*2\r\n+a\r\n", "%1\r\n+k\r\n"] {
+		match Decode(raw) {
+			.Ok(_) => t.Error("expected Incomplete for: " + raw)
+			.Err(e) => t.Assert(e.kind == .Incomplete, "wrong error kind for: " + raw)
+		}
+	}
+
+	// Protocol violations
+	for bad in ["?unknown\r\n", "+bare\n", "+bad\rx\r\n", ":notanint\r\n", ": 42\r\n", "$-2\r\n", "$abc\r\n", "$3\r\nabcXX", "*-2\r\n", "%-1\r\n", "~-1\r\n", ">-1\r\n", "!-1\r\n", "_extra\r\n", "#x\r\n", ",notfloat\r\n", "(12ab\r\n", "(\r\n", "(=)\r\n", "=3\r\nabc\r\n", "=5\r\ntxt_a\r\n"] {
+		match Decode(bad) {
+			.Ok(_) => t.Error("expected Protocol error for: " + bad)
+			.Err(e) => t.Assert(e.kind == .Protocol, "wrong error kind for: " + bad + ", got " + e.ToString())
+		}
+	}
+
+	// Max depth exceeded
+	var shallow = Decoder.WithMaxDepth(2)
+	shallow.FeedString("*1\r\n*1\r\n*1\r\n:1\r\n")
+	match shallow.DecodeNext() {
+		.Ok(_) => t.Error("expected max depth error")
+		.Err(e) => t.Assert(e.kind == .Protocol)
+	}
+}
