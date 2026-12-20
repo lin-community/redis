@@ -416,6 +416,11 @@ def MockServerState {
 			return box Value.SimpleString("WITHATTR")
 		}
 
+		if cmd == "PUSHTEST" {
+			// Handled specially by the connection loop to prepend an unsolicited RESP3 Push frame.
+			return box Value.SimpleString("AFTERPUSH")
+		}
+
 		box Value.SimpleError("ERR unknown command '" + cmd + "'")
 	}
 }
@@ -453,6 +458,9 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 			let wire = if args.Len() > 0 && args[0].ToUpper() == "ATTRTEST" {
 				let attr = box Value.Attribute([MapEntry{ key: box Value.BulkString("ttl"); value: box Value.Integer(10) }])
 				Encode(attr) + Encode(reply)
+			} else if args.Len() > 0 && args[0].ToUpper() == "PUSHTEST" {
+				let push = box Value.Push([box Value.BulkString("message"), box Value.BulkString("chan"), box Value.BulkString("hi")])
+				Encode(push) + Encode(reply)
 			} else {
 				Encode(reply)
 			}
@@ -622,6 +630,16 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 		}
 	}
 	t.Equal(attrReply.AsString() ?? "", "WITHATTR")
+
+	// RESP3 unsolicited Push frame skipping before the command reply
+	let pushReply = match client.Do(["PUSHTEST"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pushReply.AsString() ?? "", "AFTERPUSH")
 
 	// Close & closed-client guard
 	client.Close()

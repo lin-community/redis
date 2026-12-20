@@ -459,3 +459,75 @@ fun TestDecoderProtocolAndIncompleteErrors(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .Protocol)
 	}
 }
+
+@Test
+fun TestStrictIntegerAndEncodeValidation(t: ^testing.Test) {
+	// Strict RESP integer parsing rejects '+', leading zeros, whitespace, and overflow.
+	for bad in [":+5\r\n", ":05\r\n", ":-0\r\n", ": 42\r\n", ":9223372036854775808\r\n", ":-9223372036854775809\r\n"] {
+		match Decode(bad) {
+			.Ok(_) => t.Error("expected Protocol error for: " + bad)
+			.Err(e) => t.Assert(e.kind == .Protocol, "wrong kind for " + bad + ": " + e.ToString())
+		}
+	}
+	match Decode(":-9223372036854775808\r\n") {
+		.Ok(v) => t.Equal(v.AsInt() ?? 0, -9223372036854775807 - 1)
+		.Err(e) => t.Fail("min int64 decode failed: " + e.ToString())
+	}
+	// AsInt on string values uses strict parsing too.
+	t.Assert(ParseStrictI64("+7") == .None)
+	t.Assert(ParseStrictI64("007") == .None)
+	t.Assert(ParseStrictI64(" -7") == .None)
+	t.Assert(ParseStrictI64("7") == .Some(7))
+	t.Assert(ParseStrictI64("-7") == .Some(-7))
+
+	// CR/LF injection is rejected in SimpleString / SimpleError / BigNumber.
+	match TryEncode(box Value.SimpleString("OK\r\n+INJECT")) {
+		.Ok(_) => t.Error("expected SimpleString CRLF rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	match TryEncode(box Value.SimpleError("ERR bad\nline")) {
+		.Ok(_) => t.Error("expected SimpleError LF rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	match TryEncode(box Value.BigNumber("12\r\n")) {
+		.Ok(_) => t.Error("expected BigNumber CRLF rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	match TryEncode(box Value.VerbatimString{ encoding: "toolong"; data: "x" }) {
+		.Ok(_) => t.Error("expected VerbatimString encoding length rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	// BulkString remains binary safe even with embedded CR/LF.
+	match TryEncode(box Value.BulkString("a\r\nb")) {
+		.Ok(w) => t.Equal(w, "$4\r\na\r\nb\r\n")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// RESP2 vs RESP3 null encoding modes.
+	match EncodeWithProtocol(box Value.Null, 2) {
+		.Ok(w2) => t.Equal(w2, "$-1\r\n")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncodeWithProtocol(box Value.Null, 3) {
+		.Ok(w3) => t.Equal(w3, "_\r\n")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncodeWithProtocol(box Value.Null, 4) {
+		.Ok(_) => t.Error("expected invalid protocol error")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	// RESP3-only types are rejected in RESP2 mode.
+	match EncodeWithProtocol(box Value.Boolean(true), 2) {
+		.Ok(_) => t.Error("expected Boolean RESP2 rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	match EncodeWithProtocol(box Value.Map([]), 2) {
+		.Ok(_) => t.Error("expected Map RESP2 rejection")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument)
+	}
+	// RESP2 arrays recurse with RESP2 null encoding.
+	match EncodeWithProtocol(box Value.Array([box Value.SimpleString("OK"), box Value.Null]), 2) {
+		.Ok(w) => t.Equal(w, "*2\r\n+OK\r\n$-1\r\n")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

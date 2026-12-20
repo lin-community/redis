@@ -249,7 +249,8 @@ def Client {
 
 	/// Reads the next RESP value from the buffered TCP stream.
 	///
-	/// Automatically skips leading RESP3 `.Attribute` metadata frames before the reply.
+	/// Automatically skips leading RESP3 `.Attribute` metadata frames and unsolicited
+	/// `.Push` frames before the command reply. Use `ReadRawValue` to observe every frame.
 
 	pub fun ReadValue(var self) -> ^Value ! RedisError {
 		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
@@ -257,6 +258,9 @@ def Client {
 			let val = try self.ReadRawValue()
 			match *val {
 				.Attribute(_) => {
+					continue
+				}
+				.Push(_) => {
 					continue
 				}
 				_ => return .Ok(val)

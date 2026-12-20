@@ -57,30 +57,61 @@ fun IsValidBigNumber(s: String) -> Bool {
 	true
 }
 
-fun ParseStrictI64(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
-	if s.ByteAt(0).IsAsciiSpace() || s.ByteAt(s.Len() - 1).IsAsciiSpace() {
-		return .None
+fun HasCrOrLf(s: String) -> Bool {
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\r' || b == b'\n' { return true }
+		i += 1
 	}
-	I64.Parse(s)
+	false
 }
 
 /// Encodes a RESP2/RESP3 `Value` into its wire-format byte string.
+///
+/// Returns an empty string if `val` cannot be encoded (for example a `SimpleString`
+/// containing CR/LF). Use `TryEncode` / `EncodeWithProtocol` to receive the error.
 pub fun Encode(val: ^Value) -> String {
+	match EncodeWithProtocol(val, 3) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+}
+
+/// Encodes `val` as RESP3, returning an error for values that violate the RESP wire format.
+pub fun TryEncode(val: ^Value) -> String ! RedisError {
+	EncodeWithProtocol(val, 3)
+}
+
+/// Encodes `val` using the requested RESP protocol version (`2` or `3`).
+///
+/// In RESP2 mode, `.Null` is encoded as the RESP2 null bulk string (`$-1\r\n`) and
+/// RESP3-only value types are rejected with `InvalidArgument`.
+pub fun EncodeWithProtocol(val: ^Value, protocol: I64) -> String ! RedisError {
+	if protocol != 2 && protocol != 3 {
+		return .Err(RedisError.InvalidArgument("unsupported RESP protocol version: " + protocol.ToString()))
+	}
 	let sb = StringBuilder.New()
-	EncodeTo(val, sb)
-	sb.Build()
+	try EncodeToProtocol(val, protocol, sb)
+	.Ok(sb.Build())
 }
 
 /// Appends the wire-format encoding of `val` into `sb`.
-fun EncodeTo(val: ^Value, sb: StringBuilder) {
+
+fun EncodeToProtocol(val: ^Value, protocol: I64, sb: StringBuilder) -> Unit ! RedisError {
 	match *val {
 		.SimpleString(s) => {
+			if HasCrOrLf(s) {
+				return .Err(RedisError.InvalidArgument("SimpleString must not contain CR or LF"))
+			}
 			sb.AppendByte(b'+')
 			sb.Append(s)
 			sb.Append("\r\n")
 		}
 		.SimpleError(s) => {
+			if HasCrOrLf(s) {
+				return .Err(RedisError.InvalidArgument("SimpleError must not contain CR or LF"))
+			}
 			sb.AppendByte(b'-')
 			sb.Append(s)
 			sb.Append("\r\n")
@@ -103,14 +134,21 @@ fun EncodeTo(val: ^Value, sb: StringBuilder) {
 			sb.Append("\r\n")
 			var i = 0
 			for i < items.Len() {
-				EncodeTo(items[i], sb)
+				try EncodeToProtocol(items[i], protocol, sb)
 				i += 1
 			}
 		}
 		.Null => {
-			sb.Append("_\r\n")
+			if protocol == 2 {
+				sb.Append("$-1\r\n")
+			} else {
+				sb.Append("_\r\n")
+			}
 		}
 		.Boolean(b) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Boolean is not valid in RESP2"))
+			}
 			if b {
 				sb.Append("#t\r\n")
 			} else {
@@ -118,16 +156,28 @@ fun EncodeTo(val: ^Value, sb: StringBuilder) {
 			}
 		}
 		.Double(f) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Double is not valid in RESP2"))
+			}
 			sb.AppendByte(b',')
 			sb.Append(FormatRespDouble(f))
 			sb.Append("\r\n")
 		}
 		.BigNumber(s) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("BigNumber is not valid in RESP2"))
+			}
+			if !IsValidBigNumber(s) {
+				return .Err(RedisError.InvalidArgument("BigNumber must be a signed base-10 integer"))
+			}
 			sb.AppendByte(b'(')
 			sb.Append(s)
 			sb.Append("\r\n")
 		}
 		.BulkError(s) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("BulkError is not valid in RESP2"))
+			}
 			sb.AppendByte(b'!')
 			sb.AppendI64(s.Len())
 			sb.Append("\r\n")
@@ -135,6 +185,12 @@ fun EncodeTo(val: ^Value, sb: StringBuilder) {
 			sb.Append("\r\n")
 		}
 		.VerbatimString{ encoding: enc; data: d } => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("VerbatimString is not valid in RESP2"))
+			}
+			if enc.Len() != 3 {
+				return .Err(RedisError.InvalidArgument("VerbatimString encoding must be exactly 3 bytes"))
+			}
 			let totalLen = enc.Len() + 1 + d.Len()
 			sb.AppendByte(b'=')
 			sb.AppendI64(totalLen)
@@ -145,48 +201,61 @@ fun EncodeTo(val: ^Value, sb: StringBuilder) {
 			sb.Append("\r\n")
 		}
 		.Map(entries) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Map is not valid in RESP2"))
+			}
 			sb.AppendByte(b'%')
 			sb.AppendI64(entries.Len())
 			sb.Append("\r\n")
 			var i = 0
 			for i < entries.Len() {
-				EncodeTo(entries[i].key, sb)
-				EncodeTo(entries[i].value, sb)
+				try EncodeToProtocol(entries[i].key, protocol, sb)
+				try EncodeToProtocol(entries[i].value, protocol, sb)
 				i += 1
 			}
 		}
 		.Set(items) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Set is not valid in RESP2"))
+			}
 			sb.AppendByte(b'~')
 			sb.AppendI64(items.Len())
 			sb.Append("\r\n")
 			var i = 0
 			for i < items.Len() {
-				EncodeTo(items[i], sb)
+				try EncodeToProtocol(items[i], protocol, sb)
 				i += 1
 			}
 		}
 		.Push(items) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Push is not valid in RESP2"))
+			}
 			sb.AppendByte(b'>')
 			sb.AppendI64(items.Len())
 			sb.Append("\r\n")
 			var i = 0
 			for i < items.Len() {
-				EncodeTo(items[i], sb)
+				try EncodeToProtocol(items[i], protocol, sb)
 				i += 1
 			}
 		}
 		.Attribute(entries) => {
+			if protocol == 2 {
+				return .Err(RedisError.InvalidArgument("Attribute is not valid in RESP2"))
+			}
 			sb.AppendByte(b'|')
 			sb.AppendI64(entries.Len())
 			sb.Append("\r\n")
 			var i = 0
 			for i < entries.Len() {
-				EncodeTo(entries[i].key, sb)
-				EncodeTo(entries[i].value, sb)
+				try EncodeToProtocol(entries[i].key, protocol, sb)
+				try EncodeToProtocol(entries[i].value, protocol, sb)
 				i += 1
 			}
 		}
 	}
+	.Ok(.())
 }
 
 /// Encodes a Redis command (array of bulk strings) in RESP wire format.
