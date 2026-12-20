@@ -1,0 +1,253 @@
+//! Concurrency-safe bounded TCP connection pool for `Client`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.time
+
+const DEFAULT_MAX_OPEN: I64 = 8
+const DEFAULT_WAIT_TIMEOUT_MS: I64 = 2000
+
+/// Configuration for a bounded Redis connection `Pool`.
+pub struct PoolOptions {
+	pub client: Options
+	pub maxOpen: I64
+	pub waitTimeoutMs: I64
+}
+
+def PoolOptions {
+	/// Returns default pool options (`maxOpen = 8`, `waitTimeoutMs = 2000`, default client options).
+	pub fun Default() -> PoolOptions {
+		PoolOptions{
+			client: Options.Default()
+			maxOpen: DEFAULT_MAX_OPEN
+			waitTimeoutMs: DEFAULT_WAIT_TIMEOUT_MS
+		}
+	}
+}
+
+/// Point-in-time snapshot of connection pool usage.
+pub struct PoolStats {
+	pub open: I64
+	pub idle: I64
+	pub inUse: I64
+	pub maxOpen: I64
+	pub closed: Bool
+}
+
+struct PoolInner {
+	idle: List[^Client]
+	inUse: I64
+	closed: Bool
+}
+
+struct PoolState {
+	opts: PoolOptions
+	permits: Channel[I64]
+	mu: Mutex[PoolInner]
+}
+
+/// A concurrency-safe, bounded pool of Redis `Client` connections.
+///
+/// Safe to copy and share across coroutines. Unhealthy connections (those that
+/// encountered I/O, timeout, EOF, or framing errors) are discarded on release
+/// rather than returned to the idle list.
+pub struct Pool {
+	state: ^PoolState
+}
+
+fun TriggerTimer(ch: Channel[I64], ms: I64) {
+	time.SleepMillis(ms)
+	_ = ch.TrySend(1)
+}
+
+def Pool {
+	/// Opens a new connection pool, dialing and `PING`-checking one initial connection.
+	pub fun Open(opts: PoolOptions) -> Pool ! RedisError {
+		let maxOpen = if opts.maxOpen == 0 { DEFAULT_MAX_OPEN } else { opts.maxOpen }
+		if maxOpen < 1 || maxOpen > 1024 {
+			return .Err(RedisError.InvalidArgument("pool maxOpen must be in 1..1024"))
+		}
+		let waitMs = if opts.waitTimeoutMs == 0 { DEFAULT_WAIT_TIMEOUT_MS } else { opts.waitTimeoutMs }
+		if waitMs < 0 {
+			return .Err(RedisError.InvalidArgument("pool waitTimeoutMs must be non-negative"))
+		}
+		var normalized = opts
+		normalized.maxOpen = maxOpen
+		normalized.waitTimeoutMs = waitMs
+
+		var initial = try Client.ConnectWithOptions(normalized.client)
+		match initial.Ping() {
+			.Ok(_) => {}
+			.Err(e) => {
+				initial.Close()
+				return .Err(e)
+			}
+		}
+
+		let permits = Channel[I64].New(maxOpen)
+		var i = 0
+		for i < maxOpen {
+			_ = permits.TrySend(1)
+			i += 1
+		}
+
+		let idle: List[^Client] = [box initial]
+		let inner = PoolInner{ idle: idle; inUse: 0; closed: false }
+		let state = box PoolState{ opts: normalized; permits: permits; mu: Mutex[PoolInner].New(inner) }
+		.Ok(Pool{ state: state })
+	}
+
+	/// Acquires a permit, waiting up to `waitTimeoutMs` if all connections are in use.
+	fun AcquirePermit(self) -> Unit ! RedisError {
+		let closed = box false
+		self.state.mu.With((s) => {
+			*closed = s.closed
+		})
+		if *closed { return .Err(RedisError.Closed("pool is closed")) }
+
+		// Fast path: non-blocking acquire.
+		if let .Ok(_) = self.state.permits.TryRecv() {
+			return .Ok(.())
+		}
+
+		let waitMs = self.state.opts.waitTimeoutMs
+		let timer = Channel[I64].New(1)
+		_ = spawn TriggerTimer(timer, waitMs)
+		let permits = self.state.permits
+		let got = box false
+		select {
+			let item = <-permits {
+				if let .Some(_) = item {
+					*got = true
+				}
+			}
+			<-timer {
+				*got = false
+			}
+		}
+		if *got { return .Ok(.()) }
+		.Err(RedisError.Busy("connection pool exhausted"))
+	}
+
+	/// Checks out an idle healthy client or dials a new one. Caller must hold a permit.
+	fun Checkout(self) -> ^Client ! RedisError {
+		let closed = box false
+		let existing = box Option[^Client].None
+		self.state.mu.With((s) => {
+			if s.closed {
+				*closed = true
+				return
+			}
+			s.inUse += 1
+			for s.idle.Len() > 0 {
+				let c = s.idle.Pop()
+				if c.IsHealthy() {
+					*existing = .Some(c)
+					return
+				}
+				c.Close()
+			}
+		})
+		if *closed { return .Err(RedisError.Closed("pool is closed")) }
+		if let .Some(c) = *existing {
+			return .Ok(c)
+		}
+		match Client.ConnectWithOptions(self.state.opts.client) {
+			.Ok(c) => .Ok(box c)
+			.Err(e) => {
+				self.state.mu.With((s) => {
+					s.inUse -= 1
+				})
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns a client to the pool (or closes it if unhealthy or pool closed) and releases its permit.
+	fun Release(self, conn: ^Client) {
+		let keep = conn.IsHealthy()
+		let discarded = box false
+		self.state.mu.With((s) => {
+			s.inUse -= 1
+			if !s.closed && keep {
+				s.idle.Push(conn)
+			} else {
+				*discarded = true
+			}
+		})
+		if *discarded {
+			conn.Close()
+		}
+		_ = self.state.permits.TrySend(1)
+	}
+
+	/// Borrows a pooled `Client`, executes `f`, and automatically returns or discards the connection.
+	pub fun WithClient[T](self, f: (^Client) -> T ! RedisError) -> T ! RedisError {
+		try self.AcquirePermit()
+		let conn = match self.Checkout() {
+			.Ok(c) => c
+			.Err(e) => {
+				_ = self.state.permits.TrySend(1)
+				return .Err(e)
+			}
+		}
+		defer {
+			self.Release(conn)
+		}
+		f(conn)
+	}
+
+	/// Executes an arbitrary Redis command on a pooled connection.
+	pub fun Do(self, args: List[String]) -> ^Value ! RedisError {
+		self.WithClient[^Value]((c) => c.Do(args))
+	}
+
+	/// Executes a `Command` on a pooled connection.
+	pub fun Exec(self, cmd: Command) -> ^Value ! RedisError {
+		self.WithClient[^Value]((c) => c.Exec(cmd))
+	}
+
+	/// Executes a pipeline batch on a single pooled connection.
+	pub fun Pipeline(self, cmds: List[Command]) -> List[^Value] ! RedisError {
+		self.WithClient[List[^Value]]((c) => c.Pipeline(cmds))
+	}
+
+	/// Returns a snapshot of pool statistics.
+	pub fun Stats(self) -> PoolStats {
+		let out = box PoolStats{
+			open: 0
+			idle: 0
+			inUse: 0
+			maxOpen: self.state.opts.maxOpen
+			closed: false
+		}
+		self.state.mu.With((s) => {
+			let idle = s.idle.Len()
+			*out = PoolStats{
+				open: idle + s.inUse
+				idle: idle
+				inUse: s.inUse
+				maxOpen: self.state.opts.maxOpen
+				closed: s.closed
+			}
+		})
+		*out
+	}
+
+	/// Closes the pool and all currently idle connections (idempotent).
+	pub fun Close(self) {
+		let toClose: List[^Client] = []
+		self.state.mu.With((s) => {
+			if s.closed { return }
+			s.closed = true
+			for s.idle.Len() > 0 {
+				toClose.Push(s.idle.Pop())
+			}
+		})
+		var i = 0
+		for i < toClose.Len() {
+			toClose[i].Close()
+			i += 1
+		}
+	}
+}

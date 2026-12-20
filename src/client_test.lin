@@ -479,7 +479,6 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockConnection(var c, "")
@@ -488,7 +487,6 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -651,7 +649,6 @@ fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockConnection(var c, "s3cr3t")
@@ -669,7 +666,6 @@ fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
 	opts.readTimeoutMs = 3000
 
 	var client = match Client.ConnectWithOptions(opts) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect RESP3 failed: " + e.ToString())

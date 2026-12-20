@@ -9,6 +9,7 @@ pub enum ErrorKind {
 	TypeMismatch
 	Closed
 	InvalidArgument
+	Busy
 }
 
 def ErrorKind: ToString {
@@ -22,6 +23,7 @@ def ErrorKind: ToString {
 			.TypeMismatch => "type mismatch"
 			.Closed => "closed"
 			.InvalidArgument => "invalid argument"
+			.Busy => "busy"
 		}
 	}
 }
@@ -93,6 +95,12 @@ def RedisError {
 
 	pub fun InvalidArgument(message: String) -> RedisError {
 		RedisError{ kind: .InvalidArgument; message: message; code: "" }
+	}
+
+	/// Creates a pool-busy / wait-timeout error.
+
+	pub fun Busy(message: String) -> RedisError {
+		RedisError{ kind: .Busy; message: message; code: "" }
 	}
 }
 

@@ -5,7 +5,9 @@ import std.strings
 
 const DEFAULT_MAX_DEPTH: I64 = 128
 const MAX_BULK_LEN: I64 = 536870912 // 512 MiB Redis protocol limit
-const DEFAULT_READ_CHUNK: I64 = 4096
+const MAX_AGGREGATE_LEN: I64 = 1048576 // 1M elements per aggregate
+const MAX_LINE_LEN: I64 = 1048576 // 1 MiB max RESP header/simple line
+const DEFAULT_READ_CHUNK: I64 = 16384
 
 /// Formats an `F64` according to RESP3 double rules (`inf`, `-inf`, `nan`, or decimal).
 pub fun FormatRespDouble(v: F64) -> String {
@@ -444,6 +446,9 @@ def Decoder {
 		let total = self.buf.Len()
 		var i = self.pos
 		for i < total {
+			if i - self.pos > MAX_LINE_LEN {
+				return .Err(RedisError.Protocol("RESP line exceeds maximum length"))
+			}
 			let b = self.buf[i]
 			if b == b'\r' {
 				if i + 1 >= total { return .Ok(.None) }
@@ -618,8 +623,8 @@ def Decoder {
 			.None => return .Err(RedisError.Protocol("invalid aggregate length: " + line))
 		}
 		if count == -1 && kind == 0 { return .Ok(.Some(box Value.Null)) }
-		if count < 0 {
-			return .Err(RedisError.Protocol("negative aggregate length: " + line))
+		if count < 0 || count > MAX_AGGREGATE_LEN {
+			return .Err(RedisError.Protocol("aggregate length out of range: " + line))
 		}
 		let items: List[^Value] = []
 		var i = 0
@@ -645,8 +650,8 @@ def Decoder {
 			.Some(v) => v
 			.None => return .Err(RedisError.Protocol("invalid map length: " + line))
 		}
-		if pairs < 0 {
-			return .Err(RedisError.Protocol("negative map length: " + line))
+		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
+			return .Err(RedisError.Protocol("map length out of range: " + line))
 		}
 		let entries: List[MapEntry] = []
 		var i = 0

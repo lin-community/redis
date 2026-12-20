@@ -11,11 +11,12 @@ Pure-Lin RESP2/RESP3 Redis client library built on `std.net`, featuring a stream
 - **Complete RESP2 & RESP3 Codec / 完整 RESP2 & RESP3 编解码**
   - Supports Simple Strings (`+`), Simple Errors (`-`), Integers (`:`), Bulk Strings (`$`), Arrays (`*`), Nulls (`$-1` / `*-1` / `_`), Booleans (`#`), Doubles (`,` including `inf`/`-inf`/`nan`), Big Numbers (`(`), Bulk Errors (`!`), Verbatim Strings (`=`), Maps (`%`), Sets (`~`), Pushes (`>`), and Attributes (`|`).
   - Streaming buffered `Decoder` (`Feed` / `DecodeNext` / `DecodeFromReader`) with nesting-depth protection and structured `RedisError` diagnostics.
-- **Connection & Session Management / 连接与会话管理**
-  - Built directly on `std.net.TcpStream` with DNS resolution, read/write timeouts, `AUTH` (legacy & ACL), `HELLO 2/3` negotiation, and `SELECT`.
+- **Connection & Pool Management / 连接池与会话管理**
+  - Built directly on `std.net.TcpStream` with DNS resolution, read/write timeouts, connection health tracking (`IsHealthy`), `AUTH` (legacy & ACL), `HELLO 2/3` negotiation, and `SELECT`.
+  - Concurrency-safe bounded `Pool` (`Pool.Open`, `Do`, `Exec`, `Pipeline`, `WithClient`, `Stats`, `Close`) with automatic unhealthy connection eviction.
 - **Command Builder & Wrappers / 命令构建器与常用封装**
   - Generic `Do`, `Exec`, `Command` builder, and `Pipeline`.
-  - Typed helpers: `Ping`, `Get`, `Set`, `SetEx`, `SetWithOptions` (`EX`/`PX`/`NX`/`XX`/`KEEPTTL`), `Del`, `Expire`, `Ttl`, `Exists`, `Incr`/`IncrBy`, `Decr`/`DecrBy`, `HSet`/`HSetMany`, `HGet`, `HDel`, `HGetAll` (RESP2 array & RESP3 map), `LPush`/`RPush`, `LPop`/`RPop`, `LRange`, `Publish`.
+  - Typed helpers: `Ping`, `Get`, `GetDel`, `MGet`, `Set`, `SetEx`, `SetPx`, `SetWithOptions` (`EX`/`PX`/`NX`/`XX`/`KEEPTTL`), `Del`, `Expire`, `PExpire`, `Ttl`, `PTtl`, `Exists`, `Incr`/`IncrBy`, `Decr`/`DecrBy`, `HSet`/`HSetMany`, `HGet`, `HDel`, `HGetAll` (RESP2 array & RESP3 map), `LPush`/`RPush`, `LPop`/`RPop`, `LRange`, `Eval`/`EvalSha`/`ScriptLoad`, `Publish`.
 - **Zero External Dependencies / 零外部依赖**
   - Pure Lin standard library only; full offline test suite including loopback TCP end-to-end tests.
 

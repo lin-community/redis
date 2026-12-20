@@ -87,6 +87,7 @@ pub struct Client {
 	stream: net.TcpStream
 	decoder: Decoder
 	closed: Bool
+	healthy: Bool
 	protocol: I64
 }
 
@@ -113,6 +114,9 @@ def Client {
 		if opts.protocol != 2 && opts.protocol != 3 {
 			return .Err(RedisError.InvalidArgument("unsupported RESP protocol version: " + opts.protocol.ToString()))
 		}
+		if opts.db < 0 {
+			return .Err(RedisError.InvalidArgument("database index must be non-negative"))
+		}
 		let ip = match net.ResolveHost(opts.host) {
 			.Ok(addr) => addr
 			.Err(e) => return .Err(RedisError.Io("resolve host failed: " + e))
@@ -131,6 +135,7 @@ def Client {
 			stream: stream
 			decoder: Decoder.New()
 			closed: false
+			healthy: true
 			protocol: 2
 		}
 
@@ -182,6 +187,7 @@ def Client {
 			stream: stream
 			decoder: Decoder.New()
 			closed: false
+			healthy: true
 			protocol: 2
 		}
 	}
@@ -190,6 +196,12 @@ def Client {
 
 	pub fun IsClosed(self) -> Bool {
 		self.closed
+	}
+
+	/// Returns `true` if the connection is open and has not suffered an I/O or framing error.
+
+	pub fun IsHealthy(self) -> Bool {
+		!self.closed && self.healthy
 	}
 
 	/// Returns the negotiated RESP protocol version (`2` or `3`).
@@ -220,10 +232,16 @@ def Client {
 			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
 			match self.stream.Send(chunk) {
 				.Ok(n) => {
-					if n <= 0 { return .Err(RedisError.Io("socket wrote 0 bytes")) }
+					if n <= 0 {
+						self.healthy = false
+						return .Err(RedisError.Io("socket wrote 0 bytes"))
+					}
 					pos += n
 				}
-				.Err(e) => return .Err(RedisError.Io(e))
+				.Err(e) => {
+					self.healthy = false
+					return .Err(RedisError.Io(e))
+				}
 			}
 		}
 		.Ok(.())
@@ -252,19 +270,32 @@ def Client {
 	pub fun ReadRawValue(var self) -> ^Value ! RedisError {
 		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
 		for true {
-			if let .Some(v) = try self.decoder.DecodeNext() {
-				return .Ok(v)
+			match self.decoder.DecodeNext() {
+				.Ok(opt) => {
+					if let .Some(v) = opt {
+						return .Ok(v)
+					}
+				}
+				.Err(e) => {
+					self.healthy = false
+					return .Err(e)
+				}
 			}
-			match self.stream.Recv(4096) {
+			match self.stream.Recv(DEFAULT_READ_CHUNK) {
 				.Ok(chunk) => {
 					if chunk.Len() == 0 {
+						self.healthy = false
 						return .Err(RedisError.Incomplete("connection closed by peer (EOF)"))
 					}
 					self.decoder.FeedString(chunk)
 				}
-				.Err(e) => return .Err(RedisError.Io(e))
+				.Err(e) => {
+					self.healthy = false
+					return .Err(RedisError.Io(e))
+				}
 			}
 		}
+		self.healthy = false
 		.Err(RedisError.Incomplete("unexpected EOF"))
 	}
 
@@ -415,6 +446,19 @@ def Client {
 	pub fun SetWithOptions(var self, key: String, value: String, opts: SetOptions) -> Bool ! RedisError {
 		if opts.nx && opts.xx {
 			return .Err(RedisError.InvalidArgument("SET options NX and XX are mutually exclusive"))
+		}
+		var ttlFlags = 0
+		if let .Some(_) = opts.ex {
+			ttlFlags += 1
+		}
+		if let .Some(_) = opts.px {
+			ttlFlags += 1
+		}
+		if opts.keepTtl {
+			ttlFlags += 1
+		}
+		if ttlFlags > 1 {
+			return .Err(RedisError.InvalidArgument("SET TTL options EX, PX, and KEEPTTL are mutually exclusive"))
 		}
 		var cmd = Command.New("SET").Arg(key).Arg(value)
 		if let .Some(sec) = opts.ex {
@@ -600,6 +644,67 @@ def Client {
 		ExpectStringList(val, "LRANGE")
 	}
 
+	/// Executes `GETDEL <key>`, atomically returning and deleting the key's value.
+
+	pub fun GetDel(var self, key: String) -> ?String ! RedisError {
+		let val = try self.Do(["GETDEL", key])
+		ExpectOptionalString(val, "GETDEL")
+	}
+
+	/// Executes `MGET <keys...>` and returns one optional string per key.
+
+	pub fun MGet(var self, keys: List[String]) -> List[?String] ! RedisError {
+		if keys.Len() == 0 { return .Ok([]) }
+		let cmd = Command.New("MGET").Args(keys)
+		let val = try self.Exec(cmd)
+		ExpectOptionalStringList(val, "MGET")
+	}
+
+	/// Executes `SET <key> <value> PX <millis>`.
+
+	pub fun SetPx(var self, key: String, value: String, millis: I64) -> Unit ! RedisError {
+		if millis <= 0 {
+			return .Err(RedisError.InvalidArgument("PX milliseconds must be positive"))
+		}
+		let val = try self.Do(["SET", key, value, "PX", millis.ToString()])
+		ExpectOk(val)
+	}
+
+	/// Executes `PEXPIRE <key> <millis>` and returns `true` if the timeout was set.
+
+	pub fun PExpire(var self, key: String, millis: I64) -> Bool ! RedisError {
+		let val = try self.Do(["PEXPIRE", key, millis.ToString()])
+		ExpectBool(val, "PEXPIRE")
+	}
+
+	/// Executes `PTTL <key>` and returns remaining milliseconds (`-1` no expire, `-2` missing).
+
+	pub fun PTtl(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do(["PTTL", key])
+		ExpectInt(val, "PTTL")
+	}
+
+	/// Executes `EVAL <script> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
+
+	pub fun Eval(var self, script: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
+		let cmd = Command.New("EVAL").Arg(script).ArgI64(keys.Len()).Args(keys).Args(args)
+		self.Exec(cmd)
+	}
+
+	/// Executes `EVALSHA <sha> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
+
+	pub fun EvalSha(var self, sha: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
+		let cmd = Command.New("EVALSHA").Arg(sha).ArgI64(keys.Len()).Args(keys).Args(args)
+		self.Exec(cmd)
+	}
+
+	/// Executes `SCRIPT LOAD <script>` and returns the script SHA-1 digest.
+
+	pub fun ScriptLoad(var self, script: String) -> String ! RedisError {
+		let val = try self.Do(["SCRIPT", "LOAD", script])
+		ExpectString(val, "SCRIPT LOAD")
+	}
+
 	/// Executes `PUBLISH <channel> <message>` and returns the number of clients that received it.
 
 	pub fun Publish(var self, channel: String, message: String) -> I64 ! RedisError {
@@ -613,6 +718,7 @@ def Client: Close {
 	pub fun Close(var self) {
 		if !self.closed {
 			self.closed = true
+			self.healthy = false
 			self.stream.Close()
 			self.decoder.Clear()
 		}
@@ -671,6 +777,27 @@ fun ExpectStringList(val: ^Value, cmd: String) -> List[String] ! RedisError {
 		match items[i].AsString() {
 			.Some(s) => out.Push(s)
 			.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string element, got " + items[i].TypeName()))
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ExpectOptionalStringList(val: ^Value, cmd: String) -> List[?String] ! RedisError {
+	let items = match val.AsArray() {
+		.Some(arr) => arr
+		.None => return .Err(RedisError.TypeMismatch(cmd + ": expected array reply, got " + val.TypeName()))
+	}
+	let out: List[?String] = []
+	var i = 0
+	for i < items.Len() {
+		if items[i].IsNull() {
+			out.Push(.None)
+		} else {
+			match items[i].AsString() {
+				.Some(s) => out.Push(.Some(s))
+				.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string or null element, got " + items[i].TypeName()))
+			}
 		}
 		i += 1
 	}

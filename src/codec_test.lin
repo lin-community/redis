@@ -60,7 +60,6 @@ fun TestResp2BasicDecodeAndEncode(t: ^testing.Test) {
 	t.Equal(Encode(bs), "$5\r\nhello\r\n")
 
 	let emptyBs = match Decode("$0\r\n\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -94,7 +93,6 @@ fun TestResp2BasicDecodeAndEncode(t: ^testing.Test) {
 	t.Assert(nullBulk.IsNull())
 
 	let nullArr = match Decode("*-1\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -156,7 +154,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Equal(Encode(bt), "#t\r\n")
 
 	let bf = match Decode("#f\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -179,7 +176,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Assert(f1 > 3.1415 && f1 < 3.1417)
 
 	let dSci = match Decode(",-1.5e2\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -190,7 +186,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Equal(dSci.AsFloat() ?? 0.0, -150.0)
 
 	let dInf = match Decode(",inf\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -201,7 +196,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Equal(Encode(dInf), ",inf\r\n")
 
 	let dNegInf = match Decode(",-inf\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -212,7 +206,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Equal(Encode(dNegInf), ",-inf\r\n")
 
 	let dNan = match Decode(",nan\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -237,7 +230,6 @@ fun TestResp3AllTypesRoundTrip(t: ^testing.Test) {
 	t.Equal(Encode(bn), bnWire)
 
 	let bnNeg = match Decode("(-999999999999999999999999999\r\n") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.ToString())
