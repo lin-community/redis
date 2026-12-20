@@ -28,7 +28,7 @@ Add `lin-community/redis` to your `lin.toml` / 在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-"lin-community/redis" = "^0.2.0"
+"lin-community/redis" = "^0.2.1"
 ```
 
 Then fetch and build / 拉取并构建：
