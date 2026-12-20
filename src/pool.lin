@@ -112,6 +112,10 @@ def Pool {
 				return .Ok(.())
 			}
 			if start.Elapsed().AsMillis() >= waitMs {
+				// One final non-blocking attempt before reporting exhaustion.
+				if let .Ok(_) = self.state.permits.TryRecv() {
+					return .Ok(.())
+				}
 				return .Err(RedisError.Busy("connection pool exhausted"))
 			}
 			time.SleepMillis(1)
