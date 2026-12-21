@@ -125,6 +125,7 @@ def Client {
 			.Ok(s) => s
 			.Err(e) => return .Err(RedisError.Io("connect failed: " + e))
 		}
+		_ = stream.SetNoDelay(true)
 		if opts.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(opts.readTimeoutMs)
 		}
@@ -226,25 +227,13 @@ def Client {
 
 	fun SendAll(var self, payload: String) -> Unit ! RedisError {
 		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
-		var pos = 0
-		let total = payload.Len()
-		for pos < total {
-			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
-			match self.stream.Send(chunk) {
-				.Ok(n) => {
-					if n <= 0 {
-						self.healthy = false
-						return .Err(RedisError.Io("socket wrote 0 bytes"))
-					}
-					pos += n
-				}
-				.Err(e) => {
-					self.healthy = false
-					return .Err(RedisError.Io(e))
-				}
+		match self.stream.SendAll(payload) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.healthy = false
+				.Err(RedisError.Io(e))
 			}
 		}
-		.Ok(.())
 	}
 
 	/// Reads the next RESP value from the buffered TCP stream.
@@ -345,7 +334,7 @@ def Client {
 		if cmds.Len() > 0 {
 			try self.SendAll(sb.Build())
 		}
-		let replies: List[^Value] = []
+		let replies: List[^Value] = List[^Value].WithCapacity(cmds.Len())
 		var r = 0
 		for r < cmds.Len() {
 			let val = try self.ReadValue()

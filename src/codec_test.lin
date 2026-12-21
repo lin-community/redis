@@ -420,6 +420,120 @@ fun TestDecodeFromReaderAndCompaction(t: ^testing.Test) {
 }
 
 @Test
+fun TestLargeBulkPipelinedAndReadBufferCompaction(t: ^testing.Test) {
+	// Large bulk payload arriving across many 16 KiB chunks with a partial header/CRLF tail.
+	let payload = "0123456789abcdef".Repeat(16384)
+	let wire = "$262144\r\n" + payload + "\r\n"
+	let total = wire.Len()
+	var dec = Decoder.New()
+	var off = 0
+	var decoded: ?String = .None
+	for off < total {
+		let end = if off + 16384 < total { off + 16384 } else { total }
+		dec.FeedString(wire.Slice(off, end))
+		match dec.DecodeNext() {
+			.Ok(.Some(v)) => {
+				decoded = .Some(v.AsString() ?? "")
+			}
+			.Ok(.None) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		off = end
+	}
+	t.Equal(dec.Buffered(), 0)
+	match decoded {
+		.Some(s) => {
+			t.Equal(s.Len(), payload.Len())
+			t.Assert(s == payload)
+		}
+		.None => t.Fail("expected large bulk value")
+	}
+
+	// Feed with Slice[U8] and FeedBytes with List[U8] accumulation paths.
+	var feedDec = Decoder.New()
+	feedDec.Feed("+FIRST\r\n".Bytes())
+	let raw: List[U8] = []
+	let second = ":77\r\n"
+	var bi = 0
+	for bi < second.Len() {
+		raw.Push(second.ByteAt(bi))
+		bi += 1
+	}
+	feedDec.FeedBytes(raw)
+	match feedDec.DecodeNext() {
+		.Ok(.Some(v)) => t.Equal(v.AsString() ?? "", "FIRST")
+		_ => t.Fail("expected FIRST from Feed slice")
+	}
+	match feedDec.DecodeNext() {
+		.Ok(.Some(v)) => t.Equal(v.AsInt() ?? 0, 77)
+		_ => t.Fail("expected 77 from FeedBytes")
+	}
+	t.Equal(feedDec.Buffered(), 0)
+
+	// 2000 pipelined mixed RESP2/RESP3 replies fed in small chunks, forcing repeated compaction.
+	let sb = StringBuilder.New()
+	let expected = 2000
+	var i = 0
+	for i < expected {
+		let kind = i % 4
+		if kind == 0 {
+			sb.Append("+OK\r\n")
+		} else if kind == 1 {
+			sb.Append(":42\r\n")
+		} else if kind == 2 {
+			sb.Append("$3\r\nfoo\r\n")
+		} else {
+			sb.Append("*2\r\n+a\r\n_\r\n")
+		}
+		i += 1
+	}
+	let pipelineWire = sb.Build()
+	let ptotal = pipelineWire.Len()
+	var pdec = Decoder.New()
+	var poff = 0
+	var count = 0
+	for poff < ptotal {
+		let end = if poff + 512 < ptotal { poff + 512 } else { ptotal }
+		pdec.FeedString(pipelineWire.Slice(poff, end))
+		for true {
+			match pdec.DecodeNext() {
+				.Ok(.Some(v)) => {
+					let kind = count % 4
+					if kind == 0 {
+						t.Equal(v.AsString() ?? "", "OK")
+					} else if kind == 1 {
+						t.Equal(v.AsInt() ?? 0, 42)
+					} else if kind == 2 {
+						t.Equal(v.AsString() ?? "", "foo")
+					} else {
+						match v.AsArray() {
+							.Some(items) => {
+								t.Equal(items.Len(), 2)
+								t.Equal(items[0].AsString() ?? "", "a")
+								t.Assert(items[1].IsNull())
+							}
+							.None => t.Fail("expected array in pipelined reply")
+						}
+					}
+					count += 1
+				}
+				.Ok(.None) => break
+				.Err(e) => {
+					t.Fail(e.ToString())
+					return
+				}
+			}
+		}
+		poff = end
+	}
+	t.Equal(count, expected)
+	t.Equal(pdec.Buffered(), 0)
+}
+
+@Test
 fun TestCommandBuilderAndEncodeCommand(t: ^testing.Test) {
 	let cmd = Command.New("SET").Arg("mykey").Arg("myval").Arg("EX").ArgI64(60)
 	t.Equal(cmd.Len(), 5)

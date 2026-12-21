@@ -464,7 +464,7 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 			} else {
 				Encode(reply)
 			}
-			match conn.Send(wire) {
+			match conn.SendAll(wire) {
 				.Ok(_) => {}
 				.Err(_) => return
 			}
@@ -706,6 +706,83 @@ fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
 		}
 	}
 	t.Equal(profile.Get("city") ?? "", "shanghai")
+
+	client.Close()
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientLargeBulkAndPipelinedResponses(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockConnection(var c, "")
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	client.SetReadTimeoutMs(5000)
+	client.SetWriteTimeoutMs(5000)
+
+	// Large command payload (Set) and large bulk response (Get) across many TCP reads.
+	let payload = "0123456789abcdef".Repeat(8192)
+	match client.Set("big", payload) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("large SET failed: " + e.ToString())
+			_ = serverTask.Join()
+			return
+		}
+	}
+	match client.Get("big") {
+		.Ok(.Some(v)) => {
+			t.Equal(v.Len(), payload.Len())
+			t.Assert(v == payload)
+		}
+		.Ok(.None) => t.Fail("expected large bulk response")
+		.Err(e) => t.Fail("large GET failed: " + e.ToString())
+	}
+
+	// Pipelined responses coalesced over the read buffer.
+	let cmds: List[Command] = []
+	var i = 0
+	for i < 512 {
+		cmds.Push(Command.New("PING"))
+		i += 1
+	}
+	match client.Pipeline(cmds) {
+		.Ok(replies) => {
+			t.Equal(replies.Len(), 512)
+			var j = 0
+			for j < replies.Len() {
+				t.Equal(replies[j].AsString() ?? "", "PONG")
+				j += 1
+			}
+		}
+		.Err(e) => t.Fail("large pipeline failed: " + e.ToString())
+	}
 
 	client.Close()
 	_ = serverTask.Join()

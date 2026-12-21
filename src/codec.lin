@@ -392,31 +392,19 @@ def Decoder {
 	/// Appends raw bytes from `data` into the decoder buffer.
 
 	pub fun Feed(var self, data: Slice[U8]) {
-		var i = 0
-		for i < data.Len() {
-			self.buf.Push(data[i])
-			i += 1
-		}
+		self.buf.AppendSlice(data)
 	}
 
 	/// Appends all bytes of `s` into the decoder buffer.
 
 	pub fun FeedString(var self, s: String) {
-		var i = 0
-		for i < s.Len() {
-			self.buf.Push(s.ByteAt(i))
-			i += 1
-		}
+		self.buf.AppendSlice(s.Bytes())
 	}
 
 	/// Appends all bytes from `data` into the decoder buffer.
 
 	pub fun FeedBytes(var self, data: List[U8]) {
-		var i = 0
-		for i < data.Len() {
-			self.buf.Push(data[i])
-			i += 1
-		}
+		self.buf.AppendAll(data)
 	}
 
 	/// Attempts to decode the next complete RESP value from the buffer.
@@ -480,32 +468,23 @@ def Decoder {
 	}
 
 	fun MaybeCompact(var self) {
-		if self.pos >= self.buf.Len() {
+		let total = self.buf.Len()
+		if self.pos >= total {
 			self.buf.Clear()
 			self.pos = 0
 			return
 		}
-		if self.pos >= 4096 && self.pos * 2 >= self.buf.Len() {
-			let rem = self.buf.Len() - self.pos
-			let next: List[U8] = []
-			var i = 0
-			for i < rem {
-				next.Push(self.buf[self.pos + i])
-				i += 1
-			}
+		if self.pos >= 4096 && self.pos * 2 >= total {
+			let rem = total - self.pos
+			let next = List[U8].WithCapacity(rem)
+			next.AppendSlice(self.buf[self.pos..total])
 			self.buf = next
 			self.pos = 0
 		}
 	}
 
 	fun BytesToStr(self, start: I64, end: I64) -> String {
-		let sb = StringBuilder.New()
-		var i = start
-		for i < end {
-			sb.AppendByte(self.buf[i])
-			i += 1
-		}
-		sb.Build()
+		String.FromBytes(self.buf[start..end])
 	}
 
 	/// Reads a `\r\n`-terminated line (without `\r\n`).
@@ -695,7 +674,8 @@ def Decoder {
 		if count < 0 || count > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("aggregate length out of range: " + line))
 		}
-		let items: List[^Value] = []
+		let cap = if count < 4096 { count } else { 4096 }
+		let items: List[^Value] = List[^Value].WithCapacity(cap)
 		var i = 0
 		for i < count {
 			let elem = match try self.ParseValue(depth + 1) {
@@ -722,7 +702,8 @@ def Decoder {
 		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("map length out of range: " + line))
 		}
-		let entries: List[MapEntry] = []
+		let cap = if pairs < 4096 { pairs } else { 4096 }
+		let entries: List[MapEntry] = List[MapEntry].WithCapacity(cap)
 		var i = 0
 		for i < pairs {
 			let k = match try self.ParseValue(depth + 1) {
