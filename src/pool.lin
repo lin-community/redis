@@ -244,7 +244,9 @@ def Pool {
 			if s.closed { return }
 			s.closed = true
 			for s.idle.Len() > 0 {
-				toClose.Push(s.idle.Pop())
+				if let .Some(c) = s.idle.Pop() {
+					toClose.Push(c)
+				}
 			}
 		})
 		var i = 0

@@ -1,6 +1,6 @@
 [package]
 name = "redis"
-version = "0.2.1"
+version = "0.2.2"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin RESP2/RESP3 Redis client library built on std.net with streaming codec, command wrappers, and bounded connection pooling."
