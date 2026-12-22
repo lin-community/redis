@@ -140,7 +140,10 @@ def Pool {
 			}
 			s.inUse += 1
 			for s.idle.Len() > 0 {
-				let c = s.idle.Pop()
+				let c = match s.idle.Pop() {
+					.Some(v) => v
+					.None => break
+				}
 				if c.IsHealthy() {
 					*existing = .Some(c)
 					return

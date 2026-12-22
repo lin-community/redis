@@ -33,7 +33,7 @@ def MockServerState {
 
 	fun HandleCommand(var self, args: List[String]) -> ^Value {
 		if args.Len() == 0 { return box Value.SimpleError("ERR empty command") }
-		let cmd = args[0].ToUpper()
+		let cmd = args[0].ToAsciiUpper()
 
 		if cmd == "HELLO" {
 			if args.Len() >= 2 {
@@ -44,7 +44,7 @@ def MockServerState {
 					self.resp3 = false
 				}
 			}
-			if args.Len() >= 5 && args[2].ToUpper() == "AUTH" {
+			if args.Len() >= 5 && args[2].ToAsciiUpper() == "AUTH" {
 				if self.requirePass.Len() > 0 && args[4] != self.requirePass {
 					return box Value.SimpleError("WRONGPASS invalid username-password pair")
 				}
@@ -102,7 +102,7 @@ def MockServerState {
 			var keepTtl = false
 			var i = 3
 			for i < args.Len() {
-				let opt = args[i].ToUpper()
+				let opt = args[i].ToAsciiUpper()
 				if opt == "NX" {
 					nx = true
 				} else if opt == "XX" {
@@ -351,7 +351,7 @@ def MockServerState {
 			match self.lists.Get(args[1]) {
 				.Some(lst) => {
 					if lst.Len() == 0 { return box Value.Null }
-					if cmd == "RPOP" { return box Value.BulkString(lst.Pop()) }
+					if cmd == "RPOP" { return box Value.BulkString(lst.Pop() ?? "") }
 					let head = lst[0]
 					let rest: List[String] = []
 					var i = 1
@@ -427,12 +427,13 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 	var state = MockServerState.New(requirePass)
 	var dec = Decoder.New()
 	for true {
-		let chunk = match conn.Recv(4096) {
-			.Ok(s) => s
+		let buf: List[U8] = []
+		let n = match conn.Read(buf, 4096) {
+			.Ok(got) => got
 			.Err(_) => break
 		}
-		if chunk.Len() == 0 { break }
-		dec.FeedString(chunk)
+		if n == 0 { break }
+		dec.FeedString(String.FromBytes(buf[0..buf.Len()]))
 		for true {
 			let frame = match dec.DecodeNext() {
 				.Ok(opt) => match opt {
@@ -450,13 +451,13 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 				}
 			}
 			let reply = state.HandleCommand(args)
-			let wire = if args.Len() > 0 && args[0].ToUpper() == "ATTRTEST" {
+			let wire = if args.Len() > 0 && args[0].ToAsciiUpper() == "ATTRTEST" {
 				let attr = box Value.Attribute([MapEntry{ key: box Value.BulkString("ttl"); value: box Value.Integer(10) }])
 				Encode(attr) + Encode(reply)
 			} else {
 				Encode(reply)
 			}
-			match conn.Send(wire) {
+			match conn.Write(wire.Bytes()) {
 				.Ok(_) => {}
 				.Err(_) => return
 			}
@@ -466,17 +467,17 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 
 @Test
 fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
@@ -636,17 +637,17 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 
 @Test
 fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {

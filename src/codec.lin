@@ -22,7 +22,7 @@ pub fun FormatRespDouble(v: F64) -> String {
 /// Parses a RESP3 double token (supporting `inf`, `+inf`, `-inf`, `nan`, and decimal/scientific notation).
 pub fun ParseRespDouble(s: String) -> ?F64 {
 	if s.Len() == 0 { return .None }
-	let low = s.ToLower()
+	let low = s.ToAsciiLower()
 	if low == "inf" || low == "+inf" {
 		let zero: F64 = 0.0
 		return .Some(1.0 / zero)

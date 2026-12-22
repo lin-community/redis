@@ -5,6 +5,7 @@
 
 import std.net
 import std.strings
+import std.time
 
 pub struct Options {
 	pub host: String
@@ -117,19 +118,22 @@ def Client {
 		if opts.db < 0 {
 			return .Err(RedisError.InvalidArgument("database index must be non-negative"))
 		}
-		let ip = match net.ResolveHost(opts.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(RedisError.Io("resolve host failed: " + e))
+		let addrs = match net.Resolve(opts.host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(RedisError.Io("resolve host failed: " + e.ToString()))
 		}
-		var stream = match net.TcpStream.Connect(ip, opts.port) {
+		if addrs.Len() == 0 {
+			return .Err(RedisError.Io("resolve host failed: no addresses returned"))
+		}
+		var stream = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], opts.port as U16)) {
 			.Ok(s) => s
-			.Err(e) => return .Err(RedisError.Io("connect failed: " + e))
+			.Err(e) => return .Err(RedisError.Io("connect failed: " + e.ToString()))
 		}
 		if opts.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(opts.readTimeoutMs)
+			stream.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
 		}
 		if opts.writeTimeoutMs > 0 {
-			stream.SetWriteTimeoutMs(opts.writeTimeoutMs)
+			stream.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
 		}
 		var client = Client{
 			stream: stream
@@ -213,13 +217,13 @@ def Client {
 	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.stream.SetReadTimeoutMs(ms)
+		self.stream.SetReadTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.stream.SetWriteTimeoutMs(ms)
+		self.stream.SetWriteTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Sends raw encoded bytes over the underlying TCP stream, looping on partial writes.
@@ -227,10 +231,10 @@ def Client {
 	fun SendAll(var self, payload: String) -> Unit ! RedisError {
 		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
 		var pos = 0
-		let total = payload.Len()
+		let bytes = payload.Bytes()
+		let total = bytes.Len()
 		for pos < total {
-			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
-			match self.stream.Send(chunk) {
+			match self.stream.Write(bytes[pos..total]) {
 				.Ok(n) => {
 					if n <= 0 {
 						self.healthy = false
@@ -240,7 +244,7 @@ def Client {
 				}
 				.Err(e) => {
 					self.healthy = false
-					return .Err(RedisError.Io(e))
+					return .Err(RedisError.Io(e.ToString()))
 				}
 			}
 		}
@@ -281,17 +285,18 @@ def Client {
 					return .Err(e)
 				}
 			}
-			match self.stream.Recv(DEFAULT_READ_CHUNK) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 {
+			let buf: List[U8] = []
+			match self.stream.Read(buf, DEFAULT_READ_CHUNK) {
+				.Ok(n) => {
+					if n == 0 {
 						self.healthy = false
 						return .Err(RedisError.Incomplete("connection closed by peer (EOF)"))
 					}
-					self.decoder.FeedString(chunk)
+					self.decoder.FeedString(String.FromBytes(buf[0..buf.Len()]))
 				}
 				.Err(e) => {
 					self.healthy = false
-					return .Err(RedisError.Io(e))
+					return .Err(RedisError.Io(e.ToString()))
 				}
 			}
 		}

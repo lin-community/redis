@@ -26,10 +26,11 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 	var dec = Decoder.New()
 	var count = 0
 	for true {
-		match stream.Recv(4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { return }
-				dec.FeedString(chunk)
+		let buf: List[U8] = []
+		match stream.Read(buf, 4096) {
+			.Ok(got) => {
+				if got == 0 { return }
+				dec.FeedString(String.FromBytes(buf[0..buf.Len()]))
 				for true {
 					match dec.DecodeNext() {
 						.Ok(opt) => {
@@ -37,9 +38,9 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 								.Some(val) => {
 									count += 1
 									let args = ExtractCmdArgs(val)
-									let cmd = if args.Len() > 0 { args[0].ToUpper() } else { "" }
+									let cmd = if args.Len() > 0 { args[0].ToAsciiUpper() } else { "" }
 									if cmd == "PING" {
-										_ = stream.Send(Encode(box Value.SimpleString("PONG")))
+										_ = stream.Write(Encode(box Value.SimpleString("PONG")).Bytes())
 										continue
 									}
 									if dropAfter > 0 && count >= dropAfter {
@@ -55,22 +56,22 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 										*n = *c
 									})
 									if cmd == "GETDEL" {
-										_ = stream.Send(Encode(box Value.BulkString("val-" + args[1])))
+										_ = stream.Write(Encode(box Value.BulkString("val-" + args[1])).Bytes())
 									} else if cmd == "MGET" {
 										let items: List[^Value] = [box Value.BulkString("a"), box Value.Null]
-										_ = stream.Send(Encode(box Value.Array(items)))
+										_ = stream.Write(Encode(box Value.Array(items)).Bytes())
 									} else if cmd == "PEXPIRE" {
-										_ = stream.Send(Encode(box Value.Integer(1)))
+										_ = stream.Write(Encode(box Value.Integer(1)).Bytes())
 									} else if cmd == "PTTL" {
-										_ = stream.Send(Encode(box Value.Integer(2500)))
+										_ = stream.Write(Encode(box Value.Integer(2500)).Bytes())
 									} else if cmd == "EVAL" || cmd == "EVALSHA" {
-										_ = stream.Send(Encode(box Value.Integer(42)))
+										_ = stream.Write(Encode(box Value.Integer(42)).Bytes())
 									} else if cmd == "SCRIPT" {
-										_ = stream.Send(Encode(box Value.BulkString("deadbeef")))
+										_ = stream.Write(Encode(box Value.BulkString("deadbeef")).Bytes())
 									} else if cmd == "SET" {
-										_ = stream.Send(Encode(box Value.SimpleString("OK")))
+										_ = stream.Write(Encode(box Value.SimpleString("OK")).Bytes())
 									} else {
-										_ = stream.Send(Encode(box Value.Integer(*n)))
+										_ = stream.Write(Encode(box Value.Integer(*n)).Bytes())
 									}
 								}
 								.None => {
@@ -107,17 +108,17 @@ fun ExtractCmdArgs(val: ^Value) -> List[String] {
 
 @Test
 fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("bind failed: " + e)
+			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	_ = spawn ServePoolMock(listener, 0, 0)
 
 	var opts = PoolOptions.Default()
@@ -221,17 +222,17 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 
 @Test
 fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("bind failed: " + e)
+			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	_ = spawn ServePoolMock(listener, 200, 0)
 
 	var opts = PoolOptions.Default()
@@ -263,17 +264,17 @@ fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
 	_ = <-done
 
 	// Separate mock that drops connection on 2nd command (after initial PING)
-	var dropListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var dropListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("bind failed: " + e)
+			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		dropListener.Close()
 	}
-	let dropPort = dropListener.Port()
+	let dropPort = dropListener.Port() as I64
 	_ = spawn ServePoolMock(dropListener, 0, 2)
 
 	var dropOpts = PoolOptions.Default()
@@ -316,10 +317,10 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 	}
 
 	// Mutually exclusive SetOptions rejected without network I/O
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("bind failed: " + e)
+			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
@@ -327,7 +328,7 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 		listener.Close()
 	}
 	_ = spawn ServePoolMock(listener, 0, 0)
-	var client = match Client.Connect("127.0.0.1", listener.Port()) {
+	var client = match Client.Connect("127.0.0.1", listener.Port() as I64) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
