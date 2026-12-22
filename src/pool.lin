@@ -134,7 +134,10 @@ def Pool {
 			}
 			s.inUse += 1
 			for s.idle.Len() > 0 {
-				let c = s.idle.Pop()
+				let c = match s.idle.Pop() {
+					.Some(v) => v
+					.None => break
+				}
 				if c.IsHealthy() {
 					*existing = .Some(c)
 					return
@@ -235,7 +238,9 @@ def Pool {
 			if s.closed { return }
 			s.closed = true
 			for s.idle.Len() > 0 {
-				toClose.Push(s.idle.Pop())
+				if let .Some(c) = s.idle.Pop() {
+					toClose.Push(c)
+				}
 			}
 		})
 		var i = 0

@@ -22,7 +22,7 @@ pub fun FormatRespDouble(v: F64) -> String {
 /// Parses a RESP3 double token (supporting `inf`, `+inf`, `-inf`, `nan`, and decimal/scientific notation).
 pub fun ParseRespDouble(s: String) -> ?F64 {
 	if s.Len() == 0 { return .None }
-	let low = s.ToLower()
+	let low = s.ToAsciiLower()
 	if low == "inf" || low == "+inf" {
 		let zero: F64 = 0.0
 		return .Some(1.0 / zero)
@@ -399,6 +399,33 @@ def Decoder {
 
 	pub fun FeedString(var self, s: String) {
 		self.buf.AppendSlice(s.Bytes())
+	}
+
+	/// Reads up to `max` bytes from `r` and appends them directly into the
+	/// decoder buffer (persistent read buffer with head-offset compaction).
+	///
+	/// Returns the number of bytes appended; `.Ok(0)` signals EOF. `Interrupted`
+	/// reads are retried automatically and all other I/O errors are mapped to
+	/// `RedisError.Io`.
+	pub fun ReadMore[R](var self, var r: R, max: I64) -> I64 ! RedisError where R: io.Reader {
+		if max < 0 { return .Err(RedisError.InvalidArgument("negative read limit")) }
+		if max == 0 { return .Ok(0) }
+		for true {
+			let before = self.buf.Len()
+			match r.Read(self.buf, max) {
+				.Ok(n) => {
+					if n < 0 || n > max || self.buf.Len() < before {
+						return .Err(RedisError.Io("reader returned invalid byte count"))
+					}
+					return .Ok(n)
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(RedisError.Io(e.ToString()))
+				}
+			}
+		}
+		.Ok(0)
 	}
 
 	/// Appends all bytes from `data` into the decoder buffer.

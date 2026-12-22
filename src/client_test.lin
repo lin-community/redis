@@ -3,6 +3,7 @@
 import std.net
 import std.strings
 import std.testing
+import tls
 
 struct MockServerState {
 	kv: Map[String, String]
@@ -33,7 +34,7 @@ def MockServerState {
 
 	fun HandleCommand(var self, args: List[String]) -> ^Value {
 		if args.Len() == 0 { return box Value.SimpleError("ERR empty command") }
-		let cmd = args[0].ToUpper()
+		let cmd = args[0].ToAsciiUpper()
 
 		if cmd == "HELLO" {
 			if args.Len() >= 2 {
@@ -44,7 +45,7 @@ def MockServerState {
 					self.resp3 = false
 				}
 			}
-			if args.Len() >= 5 && args[2].ToUpper() == "AUTH" {
+			if args.Len() >= 5 && args[2].ToAsciiUpper() == "AUTH" {
 				if self.requirePass.Len() > 0 && args[4] != self.requirePass {
 					return box Value.SimpleError("WRONGPASS invalid username-password pair")
 				}
@@ -102,7 +103,7 @@ def MockServerState {
 			var keepTtl = false
 			var i = 3
 			for i < args.Len() {
-				let opt = args[i].ToUpper()
+				let opt = args[i].ToAsciiUpper()
 				if opt == "NX" {
 					nx = true
 				} else if opt == "XX" {
@@ -351,7 +352,13 @@ def MockServerState {
 			match self.lists.Get(args[1]) {
 				.Some(lst) => {
 					if lst.Len() == 0 { return box Value.Null }
-					if cmd == "RPOP" { return box Value.BulkString(lst.Pop()) }
+					if cmd == "RPOP" {
+						let tail = match lst.Pop() {
+							.Some(v) => v
+							.None => ""
+						}
+						return box Value.BulkString(tail)
+					}
 					let head = lst[0]
 					let rest: List[String] = []
 					var i = 1
@@ -425,19 +432,18 @@ def MockServerState {
 	}
 }
 
-fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
+fun ServeMockConnectionTransport(var transport: Transport, requirePass: String) {
 	defer {
-		conn.Close()
+		transport.Close()
 	}
 	var state = MockServerState.New(requirePass)
 	var dec = Decoder.New()
 	for true {
-		let chunk = match conn.Recv(4096) {
-			.Ok(s) => s
-			.Err(_) => break
+		let n = match dec.ReadMore[Transport](var transport, 4096) {
+			.Ok(got) => got
+			.Err(_) => return
 		}
-		if chunk.Len() == 0 { break }
-		dec.FeedString(chunk)
+		if n == 0 { return }
 		for true {
 			let frame = match dec.DecodeNext() {
 				.Ok(opt) => match opt {
@@ -455,16 +461,16 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 				}
 			}
 			let reply = state.HandleCommand(args)
-			let wire = if args.Len() > 0 && args[0].ToUpper() == "ATTRTEST" {
+			let wire = if args.Len() > 0 && args[0].ToAsciiUpper() == "ATTRTEST" {
 				let attr = box Value.Attribute([MapEntry{ key: box Value.BulkString("ttl"); value: box Value.Integer(10) }])
 				Encode(attr) + Encode(reply)
-			} else if args.Len() > 0 && args[0].ToUpper() == "PUSHTEST" {
+			} else if args.Len() > 0 && args[0].ToAsciiUpper() == "PUSHTEST" {
 				let push = box Value.Push([box Value.BulkString("message"), box Value.BulkString("chan"), box Value.BulkString("hi")])
 				Encode(push) + Encode(reply)
 			} else {
 				Encode(reply)
 			}
-			match conn.SendAll(wire) {
+			match transport.WriteAll(wire.Bytes()) {
 				.Ok(_) => {}
 				.Err(_) => return
 			}
@@ -472,19 +478,38 @@ fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
 	}
 }
 
+fun ServeMockConnection(var conn: net.TcpStream, requirePass: String) {
+	var transport = Transport.Plain(conn)
+	ServeMockConnectionTransport(var transport, requirePass)
+}
+
+fun ListenV4(port: U16) -> net.TcpListener ! String {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(l) => .Ok(l)
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun ListenV6(port: U16) -> net.TcpListener ! String {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), port)) {
+		.Ok(l) => .Ok(l)
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
 @Test
 fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0u16) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
@@ -654,17 +679,17 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 
 @Test
 fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0u16) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
@@ -713,17 +738,17 @@ fun TestClientResp3HelloAuthSelect(t: ^testing.Test) {
 
 @Test
 fun TestClientLargeBulkAndPipelinedResponses(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0u16) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.ToString())
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
@@ -811,4 +836,257 @@ fun TestClientArgumentValidation(t: ^testing.Test) {
 		}
 		.Err(e) => t.Assert(e.kind == .InvalidArgument)
 	}
+}
+
+@Test
+fun TestOptionsBackwardCompatibleLiteral(t: ^testing.Test) {
+	// Existing no-TLS Options literal must keep compiling; new TLS fields default off/empty.
+	let oldLiteral = Options{
+		host: "127.0.0.1"
+		port: 6379
+		username: ""
+		password: ""
+		db: 0
+		protocol: 2
+		readTimeoutMs: 0
+		writeTimeoutMs: 0
+	}
+	t.Assert(!oldLiteral.tlsEnabled, "tlsEnabled must default to false")
+	t.Equal(oldLiteral.rootCaPem, "")
+	t.Equal(oldLiteral.serverName, "")
+	let defaults = Options.Default()
+	t.Assert(!defaults.tlsEnabled, "Options.Default must stay plaintext for compatibility")
+	t.Equal(defaults.rootCaPem, "")
+	t.Equal(defaults.serverName, "")
+}
+
+@Test
+fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
+	var listener = match ListenV6(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockConnection(var c, "")
+		}
+		true
+	}
+	var opts = Options.Default()
+	opts.host = "::1"
+	opts.port = port
+	opts.readTimeoutMs = 3000
+	var client = match Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	t.Equal(client.Ping().Ok() ?? "", "PONG")
+	match client.Set("v6key", "v6val") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("IPv6 SET failed: " + e.ToString())
+	}
+	t.Equal((client.Get("v6key").Ok() ?? .None) ?? "", "v6val")
+	client.Close()
+	t.Assert(serverTask.Join(), "IPv6 loopback mock server failed")
+}
+
+@Test
+fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				return false
+			}
+		}
+		var transport = Transport.Tls(conn)
+		ServeMockConnectionTransport(var transport, "")
+		true
+	}
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	var client = match Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = serverTask.Join()
+			t.Fail("TLS connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	t.Equal(client.Ping().Ok() ?? "", "PONG")
+	match client.Set("tls:key", "tls-value") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("TLS SET failed: " + e.ToString())
+	}
+	t.Equal((client.Get("tls:key").Ok() ?? .None) ?? "", "tls-value")
+	let bigPayload = "tls-payload-".Repeat(2048)
+	match client.Set("tls:big", bigPayload) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("TLS big SET failed: " + e.ToString())
+	}
+	match client.Get("tls:big") {
+		.Ok(.Some(v)) => t.Assert(v == bigPayload, "TLS large bulk response mismatch")
+		.Ok(.None) => t.Fail("TLS large bulk response missing")
+		.Err(e) => t.Fail("TLS big GET failed: " + e.ToString())
+	}
+	client.Close()
+	t.Assert(serverTask.Join(), "TLS loopback mock server failed")
+}
+
+@Test
+fun TestClientTlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	// Case 1: self-signed certificate not present in system roots must be rejected.
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let badCaTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var c = s
+				c.Close()
+				false
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	var badCaOpts = Options.Default()
+	badCaOpts.host = "127.0.0.1"
+	badCaOpts.port = port
+	badCaOpts.tlsEnabled = true
+	badCaOpts.serverName = "localhost"
+	badCaOpts.readTimeoutMs = 5000
+	badCaOpts.writeTimeoutMs = 5000
+	match Client.ConnectWithOptions(badCaOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("untrusted self-signed certificate must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected TLS I/O rejection")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected TLS handshake failure detail")
+		}
+	}
+	listener.Close()
+	_ = badCaTask.Join()
+
+	// Case 2: trusted CA but hostname mismatch must be rejected (no plaintext downgrade).
+	var listener2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	let port2 = listener2.Port() as I64
+	let mismatchTask = spawn {
+		let tcp = match listener2.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var c = s
+				c.Close()
+				false
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	var mismatchOpts = Options.Default()
+	mismatchOpts.host = "127.0.0.1"
+	mismatchOpts.port = port2
+	mismatchOpts.tlsEnabled = true
+	mismatchOpts.rootCaPem = certPem
+	mismatchOpts.serverName = "wrong-host.example"
+	mismatchOpts.readTimeoutMs = 5000
+	mismatchOpts.writeTimeoutMs = 5000
+	match Client.ConnectWithOptions(mismatchOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("hostname mismatch must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected TLS I/O rejection on hostname mismatch")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected TLS handshake failure detail")
+		}
+	}
+	listener2.Close()
+	_ = mismatchTask.Join()
 }
