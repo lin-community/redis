@@ -1,6 +1,6 @@
 [package]
 name = "redis"
-version = "0.2.2"
+version = "0.2.3"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin RESP2/RESP3 Redis client library built on std.net with streaming codec, command wrappers, and bounded connection pooling."
@@ -8,4 +8,4 @@ description_zh = "基于 std.net 的纯 Lin RESP2/RESP3 Redis 客户端库，支
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.1.9"
+"lin-community/tls" = ">=0.2.0"
