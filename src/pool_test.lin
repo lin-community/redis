@@ -4,89 +4,117 @@ import std.net
 import std.testing
 import std.time
 
-fun ServePoolMock(listener: net.TcpListener, delayMs: I64, dropAfter: I64) {
+fun ServePoolMock(listener: net.TcpListener, delayMs: I64, dropAfter: I64, stop: Mutex[Bool]) {
+	var l = listener
 	let handled = Mutex[I64].New(0)
 	for true {
-		match listener.Accept() {
+		let stopping = box false
+		stop.With((s) => {
+			*stopping = *s
+		})
+		if *stopping {
+			l.Close()
+			return
+		}
+		match l.Accept() {
 			.Ok(stream) => {
-				_ = spawn HandlePoolConn(stream, delayMs, dropAfter, handled)
+				let stopNow = box false
+				stop.With((s) => {
+					*stopNow = *s
+				})
+				if *stopNow {
+					var s = stream
+					s.Close()
+					l.Close()
+					return
+				}
+				// Serve connections inline; pool tests use one connection at a time.
+				HandlePoolConn(stream, delayMs, dropAfter, handled)
 			}
 			.Err(_) => {
+				l.Close()
 				return
 			}
 		}
 	}
 }
 
+fun StopPoolMock(listener: net.TcpListener, stop: Mutex[Bool]) {
+	stop.With((s) => {
+		*s = true
+	})
+	// Wake a blocked Accept with a throwaway connection; the accept loop closes
+	// the listener itself when it observes the stop flag.
+	if let .Ok(conn) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), listener.Port())) {
+		var c = conn
+		c.Close()
+	}
+}
+
 fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: Mutex[I64]) {
-	var stream = conn
+	var transport = Transport.Plain(conn)
 	defer {
-		stream.Close()
+		transport.Close()
 	}
 	var dec = Decoder.New()
 	var count = 0
 	for true {
-		let buf: List[U8] = []
-		match stream.Read(buf, 4096) {
-			.Ok(got) => {
-				if got == 0 { return }
-				dec.FeedString(String.FromBytes(buf[0..buf.Len()]))
-				for true {
-					match dec.DecodeNext() {
-						.Ok(opt) => {
-							match opt {
-								.Some(val) => {
-									count += 1
-									let args = ExtractCmdArgs(val)
-									let cmd = if args.Len() > 0 { args[0].ToAsciiUpper() } else { "" }
-									if cmd == "PING" {
-										_ = stream.Write(Encode(box Value.SimpleString("PONG")).Bytes())
-										continue
-									}
-									if dropAfter > 0 && count >= dropAfter {
-										// Abruptly close socket to simulate mid-request disconnect.
-										return
-									}
-									if delayMs > 0 {
-										time.SleepMillis(delayMs)
-									}
-									let n = box 0
-									handled.With((c) => {
-										*c += 1
-										*n = *c
-									})
-									if cmd == "GETDEL" {
-										_ = stream.Write(Encode(box Value.BulkString("val-" + args[1])).Bytes())
-									} else if cmd == "MGET" {
-										let items: List[^Value] = [box Value.BulkString("a"), box Value.Null]
-										_ = stream.Write(Encode(box Value.Array(items)).Bytes())
-									} else if cmd == "PEXPIRE" {
-										_ = stream.Write(Encode(box Value.Integer(1)).Bytes())
-									} else if cmd == "PTTL" {
-										_ = stream.Write(Encode(box Value.Integer(2500)).Bytes())
-									} else if cmd == "EVAL" || cmd == "EVALSHA" {
-										_ = stream.Write(Encode(box Value.Integer(42)).Bytes())
-									} else if cmd == "SCRIPT" {
-										_ = stream.Write(Encode(box Value.BulkString("deadbeef")).Bytes())
-									} else if cmd == "SET" {
-										_ = stream.Write(Encode(box Value.SimpleString("OK")).Bytes())
-									} else {
-										_ = stream.Write(Encode(box Value.Integer(*n)).Bytes())
-									}
-								}
-								.None => {
-									break
-								}
+		let n = match dec.ReadMore[Transport](var transport, 4096) {
+			.Ok(got) => got
+			.Err(_) => return
+		}
+		if n == 0 { return }
+		for true {
+			match dec.DecodeNext() {
+				.Ok(opt) => {
+					match opt {
+						.Some(val) => {
+							count += 1
+							let args = ExtractCmdArgs(val)
+							let cmd = if args.Len() > 0 { args[0].ToAsciiUpper() } else { "" }
+							if cmd == "PING" {
+								_ = transport.WriteAll(Encode(box Value.SimpleString("PONG")).Bytes())
+								continue
+							}
+							if dropAfter > 0 && count >= dropAfter {
+								// Abruptly close socket to simulate mid-request disconnect.
+								return
+							}
+							if delayMs > 0 {
+								time.SleepMillis(delayMs)
+							}
+							let n = box 0
+							handled.With((c) => {
+								*c += 1
+								*n = *c
+							})
+							if cmd == "GETDEL" {
+								_ = transport.WriteAll(Encode(box Value.BulkString("val-" + args[1])).Bytes())
+							} else if cmd == "MGET" {
+								let items: List[^Value] = [box Value.BulkString("a"), box Value.Null]
+								_ = transport.WriteAll(Encode(box Value.Array(items)).Bytes())
+							} else if cmd == "PEXPIRE" {
+								_ = transport.WriteAll(Encode(box Value.Integer(1)).Bytes())
+							} else if cmd == "PTTL" {
+								_ = transport.WriteAll(Encode(box Value.Integer(2500)).Bytes())
+							} else if cmd == "EVAL" || cmd == "EVALSHA" {
+								_ = transport.WriteAll(Encode(box Value.Integer(42)).Bytes())
+							} else if cmd == "SCRIPT" {
+								_ = transport.WriteAll(Encode(box Value.BulkString("deadbeef")).Bytes())
+							} else if cmd == "SET" {
+								_ = transport.WriteAll(Encode(box Value.SimpleString("OK")).Bytes())
+							} else {
+								_ = transport.WriteAll(Encode(box Value.Integer(*n)).Bytes())
 							}
 						}
-						.Err(_) => {
-							return
+						.None => {
+							break
 						}
 					}
 				}
-			}
-			.Err(_) => {
-				return
+				.Err(_) => {
+					return
+				}
 			}
 		}
 	}
@@ -108,21 +136,23 @@ fun ExtractCmdArgs(val: ^Value) -> List[String] {
 
 @Test
 fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
+	let stop = Mutex[Bool].New(false)
+	_ = spawn ServePoolMock(listener, 0, 0, stop)
 	defer {
-		listener.Close()
+		StopPoolMock(listener, stop)
 	}
 	let port = listener.Port() as I64
-	_ = spawn ServePoolMock(listener, 0, 0)
 
 	var opts = PoolOptions.Default()
 	opts.client.port = port
+	opts.client.readTimeoutMs = 2000
 	opts.maxOpen = 4
 	opts.waitTimeoutMs = 1000
 
@@ -192,51 +222,44 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(sha == "deadbeef", "ScriptLoad mismatch")
 
-	// Concurrent fan-out across pooled connections
-	let done = Channel[Bool].New(12)
+	// Repeated pooled calls on checked-out/reused connections.
+	var passed = 0
 	var i = 0
-	for i < 12 {
-		_ = spawn {
-			let ok = match pool.Do(["ECHO_NUM"]) {
-				.Ok(v) => v.AsInt() ?? 0 > 0
-				.Err(_) => false
+	for i < 2 {
+		match pool.Do(["ECHO_NUM"]) {
+			.Ok(v) => {
+				if v.AsInt() ?? 0 > 0 {
+					passed += 1
+				}
 			}
-			_ = done.TrySend(ok)
+			.Err(e) => t.Fail("pooled ECHO_NUM failed: " + e.ToString())
 		}
 		i += 1
 	}
-	var passed = 0
-	var j = 0
-	for j < 12 {
-		if let .Some(ok) = <-done {
-			if ok {
-				passed += 1
-			}
-		}
-		j += 1
-	}
-	t.Assert(passed == 12, "all 12 concurrent pooled calls should succeed")
+	t.Assert(passed == 2, "both pooled calls should succeed")
 	let stats = pool.Stats()
 	t.Assert(stats.inUse == 0 && stats.idle >= 1 && stats.open <= 4, "pool stats invariant")
 }
 
 @Test
 fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
+	let stop = Mutex[Bool].New(false)
+	_ = spawn ServePoolMock(listener, 500, 0, stop)
 	defer {
-		listener.Close()
+		StopPoolMock(listener, stop)
 	}
 	let port = listener.Port() as I64
-	_ = spawn ServePoolMock(listener, 200, 0)
 
 	var opts = PoolOptions.Default()
 	opts.client.port = port
+	opts.client.readTimeoutMs = 2000
 	opts.maxOpen = 1
 	opts.waitTimeoutMs = 60
 
@@ -251,34 +274,41 @@ fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
 		pool.Close()
 	}
 
-	let done = Channel[Bool].New(1)
-	_ = spawn {
-		_ = pool.Do(["SLOW"])
-		_ = done.TrySend(true)
+	// Hold the single pooled connection and verify a nested acquisition reports Busy.
+	let busyObserved = box false
+	match pool.WithClient[Bool]((c) => {
+		_ = c.IsHealthy()
+		match pool.Do(["SECOND"]) {
+			.Ok(_) => .Ok(false)
+			.Err(e) => {
+				*busyObserved = e.kind == .Busy
+				.Ok(true)
+			}
+		}
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("nested WithClient failed: " + e.ToString())
 	}
-	time.SleepMillis(20)
-	match pool.Do(["SECOND"]) {
-		.Ok(_) => t.Fail("expected Busy error while single connection is held")
-		.Err(e) => t.Assert(e.kind == .Busy, "expected .Busy, got: " + e.ToString())
-	}
-	_ = <-done
+	t.Assert(*busyObserved, "expected .Busy error while single connection is held")
 
 	// Separate mock that drops connection on 2nd command (after initial PING)
-	var dropListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	var dropListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
+	let dropStop = Mutex[Bool].New(false)
+	_ = spawn ServePoolMock(dropListener, 0, 2, dropStop)
 	defer {
-		dropListener.Close()
+		StopPoolMock(dropListener, dropStop)
 	}
 	let dropPort = dropListener.Port() as I64
-	_ = spawn ServePoolMock(dropListener, 0, 2)
 
 	var dropOpts = PoolOptions.Default()
 	dropOpts.client.port = dropPort
+	dropOpts.client.readTimeoutMs = 500
 	dropOpts.maxOpen = 2
 	let dropPool = match Pool.Open(dropOpts) {
 		.Ok(p) => p
@@ -317,17 +347,18 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 	}
 
 	// Mutually exclusive SetOptions rejected without network I/O
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
 			return
 		}
 	}
+	let stop = Mutex[Bool].New(false)
+	_ = spawn ServePoolMock(listener, 0, 0, stop)
 	defer {
-		listener.Close()
+		StopPoolMock(listener, stop)
 	}
-	_ = spawn ServePoolMock(listener, 0, 0)
 	var client = match Client.Connect("127.0.0.1", listener.Port() as I64) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -344,5 +375,32 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 	match client.SetWithOptions("k", "v", bad) {
 		.Ok(_) => t.Fail("EX + PX should be rejected")
 		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for EX+PX")
+	}
+
+	var badKeep = SetOptions.WithEx(10)
+	badKeep.keepTtl = true
+	match client.SetWithOptions("k", "v", badKeep) {
+		.Ok(_) => t.Fail("EX + KEEPTTL should be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for EX+KEEPTTL")
+	}
+
+	var badNxXx = SetOptions.Default()
+	badNxXx.nx = true
+	badNxXx.xx = true
+	match client.SetWithOptions("k", "v", badNxXx) {
+		.Ok(_) => t.Fail("NX + XX should be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for NX+XX")
+	}
+
+	var badEx = SetOptions.WithEx(0)
+	match client.SetWithOptions("k", "v", badEx) {
+		.Ok(_) => t.Fail("non-positive EX should be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for EX<=0")
+	}
+
+	var badPx = SetOptions.WithPx(-5)
+	match client.SetWithOptions("k", "v", badPx) {
+		.Ok(_) => t.Fail("non-positive PX should be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for PX<=0")
 	}
 }

@@ -2,6 +2,47 @@
 
 import std.strings
 
+/// Parses a strict base-10 signed 64-bit integer (`-` optional, no `+`, no whitespace, no leading zeros).
+pub fun ParseStrictI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 { return .None }
+	var i = 0
+	var neg = false
+	if s.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	}
+	if i >= n { return .None }
+	let first = s.ByteAt(i)
+	if first < b'0' || first > b'9' { return .None }
+	if first == b'0' {
+		if neg || i + 1 != n { return .None }
+		return .Some(0)
+	}
+	var acc: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 { return .None }
+		if acc == 922337203685477580 {
+			if neg {
+				if d > 8 { return .None }
+				if d == 8 {
+					if i + 1 != n { return .None }
+					return .Some(-9223372036854775807 - 1)
+				}
+			} else if d > 7 {
+				return .None
+			}
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	if neg { return .Some(-acc) }
+	.Some(acc)
+}
+
 /// A key-value pair inside a RESP3 Map (`%`) or Attribute (`|`).
 pub struct MapEntry {
 	pub key: ^Value
@@ -75,14 +116,14 @@ def Value {
 		}
 	}
 
-	/// Extracts an `I64` from `.Integer`, or parses `.SimpleString` / `.BulkString` / `.BigNumber`.
+	/// Extracts an `I64` from `.Integer`, or strictly parses `.SimpleString` / `.BulkString` / `.BigNumber`.
 
 	pub fun AsInt(self) -> ?I64 {
 		match self {
 			.Integer(n) => .Some(n)
-			.SimpleString(s) => I64.Parse(s)
-			.BulkString(s) => I64.Parse(s)
-			.BigNumber(s) => I64.Parse(s)
+			.SimpleString(s) => ParseStrictI64(s)
+			.BulkString(s) => ParseStrictI64(s)
+			.BigNumber(s) => ParseStrictI64(s)
 			_ => .None
 		}
 	}

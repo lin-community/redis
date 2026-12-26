@@ -55,11 +55,6 @@ pub struct Pool {
 	state: ^PoolState
 }
 
-fun TriggerTimer(ch: Channel[I64], ms: I64) {
-	time.SleepMillis(ms)
-	_ = ch.TrySend(1)
-}
-
 def Pool {
 	/// Opens a new connection pool, dialing and `PING`-checking one initial connection.
 	pub fun Open(opts: PoolOptions) -> Pool ! RedisError {
@@ -111,21 +106,20 @@ def Pool {
 		}
 
 		let waitMs = self.state.opts.waitTimeoutMs
-		let timer = Channel[I64].New(1)
-		_ = spawn TriggerTimer(timer, waitMs)
-		let permits = self.state.permits
-		let got = box false
-		select {
-			let item = <-permits {
-				if let .Some(_) = item {
-					*got = true
+		let start = time.Instant.Now()
+		for true {
+			if let .Ok(_) = self.state.permits.TryRecv() {
+				return .Ok(.())
+			}
+			if start.Elapsed().AsMillis() >= waitMs {
+				// One final non-blocking attempt before reporting exhaustion.
+				if let .Ok(_) = self.state.permits.TryRecv() {
+					return .Ok(.())
 				}
+				return .Err(RedisError.Busy("connection pool exhausted"))
 			}
-			<-timer {
-				*got = false
-			}
+			time.SleepMillis(1)
 		}
-		if *got { return .Ok(.()) }
 		.Err(RedisError.Busy("connection pool exhausted"))
 	}
 
