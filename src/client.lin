@@ -413,16 +413,22 @@ def Client {
 		if self.closed {
 			return .Err(RedisError.Closed("connection is closed"))
 		}
-		let sb = StringBuilder.New()
+		var totalBytes: I64 = 0
 		var i = 0
 		for i < cmds.Len() {
 			if cmds[i].Len() == 0 {
 				return .Err(RedisError.InvalidArgument("pipeline contains empty command"))
 			}
-			sb.Append(cmds[i].Encode())
+			totalBytes += EstimateCommandWireLen(cmds[i].args)
 			i += 1
 		}
 		if cmds.Len() > 0 {
+			let sb = StringBuilder.WithCapacity(totalBytes)
+			var j = 0
+			for j < cmds.Len() {
+				AppendCommandTo(sb, cmds[j].args)
+				j += 1
+			}
 			try self.SendAll(sb.Build())
 		}
 		let replies: List[^Value] = List[^Value].WithCapacity(cmds.Len())

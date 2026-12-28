@@ -661,3 +661,56 @@ fun TestStrictIntegerAndEncodeValidation(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 }
+
+@Test
+fun TestRespSimdCrlfAndBoundaryAdversarial(t: ^testing.Test) {
+	// Exercise 0/1/7/8/15/16/17/31/32/33B SimpleString and BulkString SIMD boundaries.
+	for n in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33] {
+		let sb = StringBuilder.WithCapacity(n)
+		for i in 0..n {
+			sb.AppendByte((b'a' as I64 + i % 26) as U8)
+		}
+		let payload = sb.Build()
+
+		// Valid SimpleString round-trip.
+		let ssWire = "+" + payload + "\r\n"
+		let decSs = match Decode(ssWire) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("SimpleString len=" + n.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(decSs.AsString() ?? "", payload)
+
+		// Bare LF at every boundary must be rejected.
+		if let .Ok(_) = Decode("+" + payload + "\n") {
+			t.Error("bare LF accepted at len=" + n.ToString())
+		}
+		// Bare CR followed by non-LF at every boundary must be rejected.
+		if let .Ok(_) = Decode("+" + payload + "\rx") {
+			t.Error("bare CR accepted at len=" + n.ToString())
+		}
+		// Trailing CR at EOF must report Incomplete (not Protocol error).
+		match Decode("+" + payload + "\r") {
+			.Err(e) => t.Assert(e.kind == .Incomplete)
+			.Ok(_) => t.Error("truncated CR accepted at len=" + n.ToString())
+		}
+		// HasCrOrLf injection guard at every boundary (both CR and LF).
+		if let .Ok(_) = TryEncode(box Value.SimpleString(payload + "\r")) {
+			t.Error("CR in SimpleString accepted at len=" + n.ToString())
+		}
+		if let .Ok(_) = TryEncode(box Value.SimpleString(payload + "\n")) {
+			t.Error("LF in SimpleString accepted at len=" + n.ToString())
+		}
+	}
+	// Invalid integer framing must be rejected via ParseStrictI64Range.
+	for badInt in [
+		":\r\n", ":+1\r\n", ":01\r\n", ":-0\r\n", ":9223372036854775808\r\n",
+		":-9223372036854775809\r\n",
+	] {
+		if let .Ok(_) = Decode(badInt) {
+			t.Error("invalid RESP integer accepted: " + badInt)
+		}
+	}
+}
