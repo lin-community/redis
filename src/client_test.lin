@@ -33,7 +33,9 @@ def MockServerState {
 	}
 
 	fun HandleCommand(var self, args: List[String]) -> ^Value {
-		if args.Len() == 0 { return box Value.SimpleError("ERR empty command") }
+		if args.Len() == 0 {
+			return box Value.SimpleError("ERR empty command")
+		}
 		let cmd = args[0].ToAsciiUpper()
 
 		if cmd == "HELLO" {
@@ -51,13 +53,16 @@ def MockServerState {
 				}
 				self.authed = true
 			}
-			let entries: List[MapEntry] = [MapEntry{
-				key: box Value.BulkString("server")
-				value: box Value.BulkString("mock-redis")
-			}, MapEntry{
-				key: box Value.BulkString("proto")
-				value: box Value.Integer(if self.resp3 { 3 } else { 2 })
-			}]
+			let entries: List[MapEntry] = [
+				MapEntry{
+					key: box Value.BulkString("server")
+					value: box Value.BulkString("mock-redis")
+				},
+				MapEntry{
+					key: box Value.BulkString("proto")
+					value: box Value.Integer(if self.resp3 { 3 } else { 2 })
+				},
+			]
 			return box Value.Map(entries)
 		}
 
@@ -76,7 +81,9 @@ def MockServerState {
 			return box Value.SimpleString("OK")
 		}
 
-		if !self.authed { return box Value.BulkError("NOAUTH Authentication required") }
+		if !self.authed {
+			return box Value.BulkError("NOAUTH Authentication required")
+		}
 
 		if cmd == "SELECT" {
 			if args.Len() < 2 {
@@ -87,7 +94,9 @@ def MockServerState {
 		}
 
 		if cmd == "PING" {
-			if args.Len() >= 2 { return box Value.BulkString(args[1]) }
+			if args.Len() >= 2 {
+				return box Value.BulkString(args[1])
+			}
 			return box Value.SimpleString("PONG")
 		}
 
@@ -121,8 +130,12 @@ def MockServerState {
 				i += 1
 			}
 			let exists = self.kv.Has(key)
-			if nx && exists { return box Value.Null }
-			if xx && !exists { return box Value.Null }
+			if nx && exists {
+				return box Value.Null
+			}
+			if xx && !exists {
+				return box Value.Null
+			}
 			self.kv.Set(key, val)
 			if let .Some(sec) = ttl {
 				self.ttls.Set(key, sec)
@@ -167,7 +180,9 @@ def MockServerState {
 				return box Value.SimpleError("ERR wrong number of arguments")
 			}
 			let key = args[1]
-			if !self.kv.Has(key) { return box Value.Integer(0) }
+			if !self.kv.Has(key) {
+				return box Value.Integer(0)
+			}
 			self.ttls.Set(key, I64.Parse(args[2]) ?? 0)
 			return box Value.Integer(1)
 		}
@@ -177,7 +192,9 @@ def MockServerState {
 				return box Value.SimpleError("ERR wrong number of arguments")
 			}
 			let key = args[1]
-			if !self.kv.Has(key) { return box Value.Integer(-2) }
+			if !self.kv.Has(key) {
+				return box Value.Integer(-2)
+			}
 			match self.ttls.Get(key) {
 				.Some(sec) => return box Value.Integer(sec)
 				.None => return box Value.Integer(-1)
@@ -303,7 +320,9 @@ def MockServerState {
 					return box Value.Array(flat)
 				}
 				.None => {
-					if self.resp3 { return box Value.Map([]) }
+					if self.resp3 {
+						return box Value.Map([])
+					}
 					return box Value.Array([])
 				}
 			}
@@ -351,7 +370,9 @@ def MockServerState {
 			}
 			match self.lists.Get(args[1]) {
 				.Some(lst) => {
-					if lst.Len() == 0 { return box Value.Null }
+					if lst.Len() == 0 {
+						return box Value.Null
+					}
 					if cmd == "RPOP" {
 						let tail = match lst.Pop() {
 							.Some(v) => v
@@ -443,7 +464,9 @@ fun ServeMockConnectionTransport(var transport: Transport, requirePass: String) 
 			.Ok(got) => got
 			.Err(_) => return
 		}
-		if n == 0 { return }
+		if n == 0 {
+			return
+		}
 		for true {
 			let frame = match dec.DecodeNext() {
 				.Ok(opt) => match opt {
@@ -465,7 +488,10 @@ fun ServeMockConnectionTransport(var transport: Transport, requirePass: String) 
 				let attr = box Value.Attribute([MapEntry{ key: box Value.BulkString("ttl"); value: box Value.Integer(10) }])
 				Encode(attr) + Encode(reply)
 			} else if args.Len() > 0 && args[0].ToAsciiUpper() == "PUSHTEST" {
-				let push = box Value.Push([box Value.BulkString("message"), box Value.BulkString("chan"), box Value.BulkString("hi")])
+				let push = box Value.Push([
+					box Value.BulkString("message"), box Value.BulkString("chan"),
+					box Value.BulkString("hi"),
+				])
 				Encode(push) + Encode(reply)
 			} else {
 				Encode(reply)
@@ -624,7 +650,12 @@ fun TestClientCommandsResp2EndToEnd(t: ^testing.Test) {
 	t.Equal(client.Publish("events", "deploy").Ok() ?? 0, 2)
 
 	// Pipeline (including server error inside pipeline)
-	let pipeReplies = match client.Pipeline([Command.New("PING"), Command.New("SET").Arg("pk").Arg("pv"), Command.New("GET").Arg("pk"), Command.New("NOSUCHCMD")]) {
+	let pipeReplies = match client.Pipeline([
+		Command.New("PING"),
+		Command.New("SET").Arg("pk").Arg("pv"),
+		Command.New("GET").Arg("pk"),
+		Command.New("NOSUCHCMD"),
+	]) {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -906,7 +937,7 @@ fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
 
 @Test
 fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)
@@ -930,7 +961,7 @@ fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+		let conn = match tls.TlsServer.Accept(tcp, srvCfg) {
 			.Ok(s) => s
 			.Err(_) => {
 				var c = tcp
@@ -984,7 +1015,7 @@ fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 
 @Test
 fun TestClientTlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)

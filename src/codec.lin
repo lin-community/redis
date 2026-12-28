@@ -11,9 +11,13 @@ const DEFAULT_READ_CHUNK: I64 = 16384
 
 /// Formats an `F64` according to RESP3 double rules (`inf`, `-inf`, `nan`, or decimal).
 pub fun FormatRespDouble(v: F64) -> String {
-	if v != v { return "nan" }
+	if v != v {
+		return "nan"
+	}
 	if v - v != 0.0 {
-		if v > 0.0 { return "inf" }
+		if v > 0.0 {
+			return "inf"
+		}
 		return "-inf"
 	}
 	v.ToString()
@@ -21,7 +25,9 @@ pub fun FormatRespDouble(v: F64) -> String {
 
 /// Parses a RESP3 double token (supporting `inf`, `+inf`, `-inf`, `nan`, and decimal/scientific notation).
 pub fun ParseRespDouble(s: String) -> ?F64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	let low = s.ToAsciiLower()
 	if low == "inf" || low == "+inf" {
 		let zero: F64 = 0.0
@@ -43,15 +49,21 @@ pub fun ParseRespDouble(s: String) -> ?F64 {
 }
 
 fun IsValidBigNumber(s: String) -> Bool {
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var i = 0
 	let first = s.ByteAt(0)
 	if first == b'-' || first == b'+' {
 		i = 1
 	}
-	if i >= s.Len() { return false }
+	if i >= s.Len() {
+		return false
+	}
 	for i < s.Len() {
-		if !s.ByteAt(i).IsAsciiDigit() { return false }
+		if !s.ByteAt(i).IsAsciiDigit() {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -61,7 +73,9 @@ fun HasCrOrLf(s: String) -> Bool {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == b'\r' || b == b'\n' { return true }
+		if b == b'\r' || b == b'\n' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -408,8 +422,12 @@ def Decoder {
 	/// reads are retried automatically and all other I/O errors are mapped to
 	/// `RedisError.Io`.
 	pub fun ReadMore[R](var self, var r: R, max: I64) -> I64 ! RedisError where R: io.Reader {
-		if max < 0 { return .Err(RedisError.InvalidArgument("negative read limit")) }
-		if max == 0 { return .Ok(0) }
+		if max < 0 {
+			return .Err(RedisError.InvalidArgument("negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
 		for true {
 			let before = self.buf.Len()
 			match r.Read(self.buf, max) {
@@ -420,7 +438,9 @@ def Decoder {
 					return .Ok(n)
 				}
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(RedisError.Io(e.ToString()))
 				}
 			}
@@ -441,7 +461,9 @@ def Decoder {
 	/// - Returns `.Err(e)` if the buffered frame violates the RESP2/RESP3 specification.
 
 	pub fun DecodeNext(var self) -> ?^Value ! RedisError {
-		if self.pos >= self.buf.Len() { return .Ok(.None) }
+		if self.pos >= self.buf.Len() {
+			return .Ok(.None)
+		}
 		let startPos = self.pos
 		match self.ParseValue(0) {
 			.Ok(opt) => {
@@ -486,7 +508,9 @@ def Decoder {
 					}
 				}
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(RedisError.Io(e.ToString()))
 				}
 			}
@@ -526,7 +550,9 @@ def Decoder {
 			}
 			let b = self.buf[i]
 			if b == b'\r' {
-				if i + 1 >= total { return .Ok(.None) }
+				if i + 1 >= total {
+					return .Ok(.None)
+				}
 				if self.buf[i + 1] != b'\n' {
 					return .Err(RedisError.Protocol("expected LF after CR in RESP line"))
 				}
@@ -546,7 +572,9 @@ def Decoder {
 
 	fun ReadExactCrlf(var self, n: I64) -> ?String ! RedisError {
 		let need = n + 2
-		if self.buf.Len() - self.pos < need { return .Ok(.None) }
+		if self.buf.Len() - self.pos < need {
+			return .Ok(.None)
+		}
 		let end = self.pos + n
 		if self.buf[end] != b'\r' || self.buf[end + 1] != b'\n' {
 			return .Err(RedisError.Protocol("missing CRLF terminator after bulk payload"))
@@ -560,7 +588,9 @@ def Decoder {
 		if depth > self.maxDepth {
 			return .Err(RedisError.Protocol("maximum RESP nesting depth exceeded"))
 		}
-		if self.pos >= self.buf.Len() { return .Ok(.None) }
+		if self.pos >= self.buf.Len() {
+			return .Ok(.None)
+		}
 		let prefix = self.buf[self.pos]
 		self.pos += 1
 
@@ -589,14 +619,30 @@ def Decoder {
 			}
 			return .Ok(.Some(box Value.Integer(n)))
 		}
-		if prefix == b'$' { return self.ParseBulk(false) }
-		if prefix == b'!' { return self.ParseBulk(true) }
-		if prefix == b'=' { return self.ParseVerbatim() }
-		if prefix == b'*' { return self.ParseSeq(depth, 0) }
-		if prefix == b'~' { return self.ParseSeq(depth, 1) }
-		if prefix == b'>' { return self.ParseSeq(depth, 2) }
-		if prefix == b'%' { return self.ParseMap(depth, false) }
-		if prefix == b'|' { return self.ParseMap(depth, true) }
+		if prefix == b'$' {
+			return self.ParseBulk(false)
+		}
+		if prefix == b'!' {
+			return self.ParseBulk(true)
+		}
+		if prefix == b'=' {
+			return self.ParseVerbatim()
+		}
+		if prefix == b'*' {
+			return self.ParseSeq(depth, 0)
+		}
+		if prefix == b'~' {
+			return self.ParseSeq(depth, 1)
+		}
+		if prefix == b'>' {
+			return self.ParseSeq(depth, 2)
+		}
+		if prefix == b'%' {
+			return self.ParseMap(depth, false)
+		}
+		if prefix == b'|' {
+			return self.ParseMap(depth, true)
+		}
 		if prefix == b'_' {
 			let line = match try self.ReadLine() {
 				.Some(s) => s
@@ -612,8 +658,12 @@ def Decoder {
 				.Some(s) => s
 				.None => return .Ok(.None)
 			}
-			if line == "t" { return .Ok(.Some(box Value.Boolean(true))) }
-			if line == "f" { return .Ok(.Some(box Value.Boolean(false))) }
+			if line == "t" {
+				return .Ok(.Some(box Value.Boolean(true)))
+			}
+			if line == "f" {
+				return .Ok(.Some(box Value.Boolean(false)))
+			}
 			return .Err(RedisError.Protocol("invalid RESP3 boolean: " + line))
 		}
 		if prefix == b',' {
@@ -650,7 +700,9 @@ def Decoder {
 			.Some(v) => v
 			.None => return .Err(RedisError.Protocol("invalid bulk length: " + line))
 		}
-		if n == -1 && !isError { return .Ok(.Some(box Value.Null)) }
+		if n == -1 && !isError {
+			return .Ok(.Some(box Value.Null))
+		}
 		if n < 0 || n > MAX_BULK_LEN {
 			return .Err(RedisError.Protocol("bulk length out of range: " + line))
 		}
@@ -658,7 +710,9 @@ def Decoder {
 			.Some(s) => s
 			.None => return .Ok(.None)
 		}
-		if isError { return .Ok(.Some(box Value.BulkError(data))) }
+		if isError {
+			return .Ok(.Some(box Value.BulkError(data)))
+		}
 		.Ok(.Some(box Value.BulkString(data)))
 	}
 
@@ -697,7 +751,9 @@ def Decoder {
 			.Some(v) => v
 			.None => return .Err(RedisError.Protocol("invalid aggregate length: " + line))
 		}
-		if count == -1 && kind == 0 { return .Ok(.Some(box Value.Null)) }
+		if count == -1 && kind == 0 {
+			return .Ok(.Some(box Value.Null))
+		}
 		if count < 0 || count > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("aggregate length out of range: " + line))
 		}
@@ -712,8 +768,12 @@ def Decoder {
 			items.Push(elem)
 			i += 1
 		}
-		if kind == 1 { return .Ok(.Some(box Value.Set(items))) }
-		if kind == 2 { return .Ok(.Some(box Value.Push(items))) }
+		if kind == 1 {
+			return .Ok(.Some(box Value.Set(items)))
+		}
+		if kind == 2 {
+			return .Ok(.Some(box Value.Push(items)))
+		}
 		.Ok(.Some(box Value.Array(items)))
 	}
 
@@ -744,7 +804,9 @@ def Decoder {
 			entries.Push(MapEntry{ key: k; value: v })
 			i += 1
 		}
-		if isAttribute { return .Ok(.Some(box Value.Attribute(entries))) }
+		if isAttribute {
+			return .Ok(.Some(box Value.Attribute(entries)))
+		}
 		.Ok(.Some(box Value.Map(entries)))
 	}
 }

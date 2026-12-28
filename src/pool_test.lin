@@ -9,9 +9,9 @@ fun ServePoolMock(listener: net.TcpListener, delayMs: I64, dropAfter: I64, stop:
 	let handled = Mutex[I64].New(0)
 	for true {
 		let stopping = box false
-		stop.With((s) => {
+		stop.With { s =>
 			*stopping = *s
-		})
+		}
 		if *stopping {
 			l.Close()
 			return
@@ -19,9 +19,9 @@ fun ServePoolMock(listener: net.TcpListener, delayMs: I64, dropAfter: I64, stop:
 		match l.Accept() {
 			.Ok(stream) => {
 				let stopNow = box false
-				stop.With((s) => {
+				stop.With { s =>
 					*stopNow = *s
-				})
+				}
 				if *stopNow {
 					var s = stream
 					s.Close()
@@ -40,9 +40,9 @@ fun ServePoolMock(listener: net.TcpListener, delayMs: I64, dropAfter: I64, stop:
 }
 
 fun StopPoolMock(listener: net.TcpListener, stop: Mutex[Bool]) {
-	stop.With((s) => {
+	stop.With { s =>
 		*s = true
-	})
+	}
 	// Wake a blocked Accept with a throwaway connection; the accept loop closes
 	// the listener itself when it observes the stop flag.
 	if let .Ok(conn) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), listener.Port())) {
@@ -63,7 +63,9 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 			.Ok(got) => got
 			.Err(_) => return
 		}
-		if n == 0 { return }
+		if n == 0 {
+			return
+		}
 		for true {
 			match dec.DecodeNext() {
 				.Ok(opt) => {
@@ -71,7 +73,11 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 						.Some(val) => {
 							count += 1
 							let args = ExtractCmdArgs(val)
-							let cmd = if args.Len() > 0 { args[0].ToAsciiUpper() } else { "" }
+							let cmd = if args.Len() > 0 {
+								args[0].ToAsciiUpper()
+							} else {
+								""
+							}
 							if cmd == "PING" {
 								_ = transport.WriteAll(Encode(box Value.SimpleString("PONG")).Bytes())
 								continue
@@ -84,10 +90,10 @@ fun HandlePoolConn(conn: net.TcpStream, delayMs: I64, dropAfter: I64, handled: M
 								time.SleepMillis(delayMs)
 							}
 							let n = box 0
-							handled.With((c) => {
+							handled.With { c =>
 								*c += 1
 								*n = *c
-							})
+							}
 							if cmd == "GETDEL" {
 								_ = transport.WriteAll(Encode(box Value.BulkString("val-" + args[1])).Bytes())
 							} else if cmd == "MGET" {
@@ -136,7 +142,7 @@ fun ExtractCmdArgs(val: ^Value) -> List[String] {
 
 @Test
 fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
@@ -168,7 +174,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 
 	// Verify typed helpers via WithClient
-	let gd = match pool.WithClient[?String]((c) => c.GetDel("k1")) {
+	let gd = match pool.WithClient[?String](c => c.GetDel("k1")) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("GetDel failed: " + e.ToString())
@@ -177,7 +183,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(gd == .Some("val-k1"), "GetDel value mismatch")
 
-	let mg = match pool.WithClient[List[?String]]((c) => c.MGet(["a", "b"])) {
+	let mg = match pool.WithClient[List[?String]](c => c.MGet(["a", "b"])) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("MGet failed: " + e.ToString())
@@ -186,7 +192,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(mg.Len() == 2 && mg[0] == .Some("a") && mg[1] == .None, "MGet mismatch")
 
-	let pe = match pool.WithClient[Bool]((c) => c.PExpire("k1", 3000)) {
+	let pe = match pool.WithClient[Bool](c => c.PExpire("k1", 3000)) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("PExpire failed: " + e.ToString())
@@ -195,7 +201,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(pe, "PExpire expected true")
 
-	let pt = match pool.WithClient[I64]((c) => c.PTtl("k1")) {
+	let pt = match pool.WithClient[I64](c => c.PTtl("k1")) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("PTtl failed: " + e.ToString())
@@ -204,7 +210,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(pt == 2500, "PTtl expected 2500")
 
-	let ev = match pool.WithClient[^Value]((c) => c.Eval("return 42", ["k"], ["a"])) {
+	let ev = match pool.WithClient[^Value](c => c.Eval("return 42", ["k"], ["a"])) {
 		.Ok(v) => v.AsInt() ?? 0
 		.Err(e) => {
 			t.Fail("Eval failed: " + e.ToString())
@@ -213,7 +219,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 	}
 	t.Assert(ev == 42, "Eval expected 42")
 
-	let sha = match pool.WithClient[String]((c) => c.ScriptLoad("return 42")) {
+	let sha = match pool.WithClient[String](c => c.ScriptLoad("return 42")) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ScriptLoad failed: " + e.ToString())
@@ -243,7 +249,7 @@ fun TestPoolConcurrentAndCommands(t: ^testing.Test) {
 
 @Test
 fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
@@ -276,7 +282,7 @@ fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
 
 	// Hold the single pooled connection and verify a nested acquisition reports Busy.
 	let busyObserved = box false
-	match pool.WithClient[Bool]((c) => {
+	match pool.WithClient[Bool](c => {
 		_ = c.IsHealthy()
 		match pool.Do(["SECOND"]) {
 			.Ok(_) => .Ok(false)
@@ -292,7 +298,7 @@ fun TestPoolBusyTimeoutAndUnhealthyDiscard(t: ^testing.Test) {
 	t.Assert(*busyObserved, "expected .Busy error while single connection is held")
 
 	// Separate mock that drops connection on 2nd command (after initial PING)
-	var dropListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+	let dropListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
@@ -347,7 +353,7 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 	}
 
 	// Mutually exclusive SetOptions rejected without network I/O
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("bind failed: " + e.ToString())
@@ -392,13 +398,13 @@ fun TestClientAndCodecValidationFixes(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for NX+XX")
 	}
 
-	var badEx = SetOptions.WithEx(0)
+	let badEx = SetOptions.WithEx(0)
 	match client.SetWithOptions("k", "v", badEx) {
 		.Ok(_) => t.Fail("non-positive EX should be rejected")
 		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for EX<=0")
 	}
 
-	var badPx = SetOptions.WithPx(-5)
+	let badPx = SetOptions.WithPx(-5)
 	match client.SetWithOptions("k", "v", badPx) {
 		.Ok(_) => t.Fail("non-positive PX should be rejected")
 		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument for PX<=0")

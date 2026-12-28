@@ -429,7 +429,11 @@ fun TestLargeBulkPipelinedAndReadBufferCompaction(t: ^testing.Test) {
 	var off = 0
 	var decoded: ?String = .None
 	for off < total {
-		let end = if off + 16384 < total { off + 16384 } else { total }
+		let end = if off + 16384 < total {
+			off + 16384
+		} else {
+			total
+		}
 		dec.FeedString(wire.Slice(off, end))
 		match dec.DecodeNext() {
 			.Ok(.Some(v)) => {
@@ -496,7 +500,11 @@ fun TestLargeBulkPipelinedAndReadBufferCompaction(t: ^testing.Test) {
 	var poff = 0
 	var count = 0
 	for poff < ptotal {
-		let end = if poff + 512 < ptotal { poff + 512 } else { ptotal }
+		let end = if poff + 512 < ptotal {
+			poff + 512
+		} else {
+			ptotal
+		}
 		pdec.FeedString(pipelineWire.Slice(poff, end))
 		for true {
 			match pdec.DecodeNext() {
@@ -558,7 +566,12 @@ fun TestDecoderProtocolAndIncompleteErrors(t: ^testing.Test) {
 	}
 
 	// Protocol violations
-	for bad in ["?unknown\r\n", "+bare\n", "+bad\rx\r\n", ":notanint\r\n", ": 42\r\n", "$-2\r\n", "$abc\r\n", "$3\r\nabcXX", "*-2\r\n", "%-1\r\n", "~-1\r\n", ">-1\r\n", "!-1\r\n", "_extra\r\n", "#x\r\n", ",notfloat\r\n", "(12ab\r\n", "(\r\n", "(=)\r\n", "=3\r\nabc\r\n", "=5\r\ntxt_a\r\n"] {
+	for bad in [
+		"?unknown\r\n", "+bare\n", "+bad\rx\r\n", ":notanint\r\n", ": 42\r\n", "$-2\r\n",
+		"$abc\r\n", "$3\r\nabcXX", "*-2\r\n", "%-1\r\n", "~-1\r\n", ">-1\r\n", "!-1\r\n",
+		"_extra\r\n", "#x\r\n", ",notfloat\r\n", "(12ab\r\n", "(\r\n", "(=)\r\n", "=3\r\nabc\r\n",
+		"=5\r\ntxt_a\r\n",
+	] {
 		match Decode(bad) {
 			.Ok(_) => t.Error("expected Protocol error for: " + bad)
 			.Err(e) => t.Assert(e.kind == .Protocol, "wrong error kind for: " + bad + ", got " + e.ToString())
@@ -577,7 +590,10 @@ fun TestDecoderProtocolAndIncompleteErrors(t: ^testing.Test) {
 @Test
 fun TestStrictIntegerAndEncodeValidation(t: ^testing.Test) {
 	// Strict RESP integer parsing rejects '+', leading zeros, whitespace, and overflow.
-	for bad in [":+5\r\n", ":05\r\n", ":-0\r\n", ": 42\r\n", ":9223372036854775808\r\n", ":-9223372036854775809\r\n"] {
+	for bad in [
+		":+5\r\n", ":05\r\n", ":-0\r\n", ": 42\r\n", ":9223372036854775808\r\n",
+		":-9223372036854775809\r\n",
+	] {
 		match Decode(bad) {
 			.Ok(_) => t.Error("expected Protocol error for: " + bad)
 			.Err(e) => t.Assert(e.kind == .Protocol, "wrong kind for " + bad + ": " + e.ToString())

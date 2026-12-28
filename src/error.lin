@@ -107,7 +107,9 @@ def RedisError {
 def RedisError: ToString {
 	/// Formats this error with its kind prefix and message.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "redis(" + self.kind.ToString() + ")" }
+		if self.message.Len() == 0 {
+			return "redis(" + self.kind.ToString() + ")"
+		}
 		"redis(" + self.kind.ToString() + "): " + self.message
 	}
 }

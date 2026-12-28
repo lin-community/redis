@@ -5,7 +5,7 @@ import std.testing
 
 fun BenchPayload(size: I64) -> String {
 	let sb = StringBuilder.New()
-	var pattern = "0123456789abcdef"
+	let pattern = "0123456789abcdef"
 	var i = 0
 	for i < size {
 		sb.AppendByte(pattern.ByteAt(i % 16))
@@ -30,10 +30,10 @@ fun BenchEncodeCommandSet1KB(b: ^testing.Bench) {
 	let cmd = Command.New("SET").Arg("bench:key").Arg(value)
 	let wire = cmd.Encode()
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let encoded = cmd.Encode()
 		b.Keep(encoded.Len())
-	})
+	}
 }
 
 @Bench
@@ -42,7 +42,7 @@ fun BenchDecodeBulk1KB(b: ^testing.Bench) {
 	let wire = Encode(box Value.BulkString(value))
 	let dec = box Decoder.New()
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*dec).Clear()
 		(*dec).Feed(wire.Bytes())
 		match (*dec).DecodeNext() {
@@ -55,7 +55,7 @@ fun BenchDecodeBulk1KB(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(false)
 		}
-	})
+	}
 }
 
 @Bench
@@ -75,7 +75,7 @@ fun BenchDecodeArray32Bulk(b: ^testing.Bench) {
 	let wire = Encode(box Value.Array(items))
 	let dec = box Decoder.New()
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*dec).Clear()
 		(*dec).Feed(wire.Bytes())
 		match (*dec).DecodeNext() {
@@ -91,7 +91,7 @@ fun BenchDecodeArray32Bulk(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -107,7 +107,7 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -118,7 +118,9 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(got) => got
 				.Err(_) => return false
 			}
-			if n == 0 { return true }
+			if n == 0 {
+				return true
+			}
 			match tr.WriteAll(echo.AsSlice()) {
 				.Ok(_) => {}
 				.Err(_) => return false
@@ -130,10 +132,10 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		.Ok(c) => c
 		.Err(_) => panic "bench: connect failed"
 	}
-	var tr = Transport.Plain(clientTcp)
+	let tr = Transport.Plain(clientTcp)
 	let readBuf: List[U8] = List[U8].WithCapacity(2048)
 	b.SetBytes(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		match tr.WriteAll(payload.AsSlice()) {
 			.Ok(_) => {}
 			.Err(_) => b.Keep(false)
@@ -145,11 +147,13 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(v) => v
 				.Err(_) => 0
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			got += n
 		}
 		b.Keep(got)
-	})
+	}
 	tr.Close()
 	listener.Close()
 	_ = serverTask.Join()

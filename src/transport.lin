@@ -57,7 +57,9 @@ def Transport {
 				*self = Transport.Tls(t)
 				match res {
 					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .Ok(0) }
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
@@ -86,7 +88,9 @@ def Transport {
 						}
 						.Err(e) => {
 							*self = Transport.Plain(s)
-							if e.kind == .Interrupted { continue }
+							if e.kind == .Interrupted {
+								continue
+							}
 							return .Err(e)
 						}
 					}

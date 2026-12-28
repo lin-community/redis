@@ -107,8 +107,12 @@ fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! RedisError {
 	if addrs.Len() == 0 {
 		return .Err(RedisError.Io("resolve host failed: no addresses returned"))
 	}
-	let connectTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
-	let connectOpts = net.ConnectOptions{
+	let connectTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	let connectOpts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(connectTimeoutMs)
 		noDelay: true
 		keepAlive: false
@@ -137,7 +141,9 @@ fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! RedisError {
 
 fun DialTransport(opts: Options) -> Transport ! RedisError {
 	var tcp = try ConnectPlainTcp(opts)
-	if !opts.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+	if !opts.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
 	// TLS is explicitly requested: any handshake/verification failure must reject
 	// the connection instead of silently downgrading to plaintext.
 	var tlsConfig = tls.TlsClientConfig.Default()
@@ -152,7 +158,11 @@ fun DialTransport(opts: Options) -> Transport ! RedisError {
 			}
 		}
 	}
-	let verifyName = if opts.serverName.Len() > 0 { opts.serverName } else { opts.host }
+	let verifyName = if opts.serverName.Len() > 0 {
+		opts.serverName
+	} else {
+		opts.host
+	}
 	match tls.TlsClient.Handshake(tcp, verifyName, tlsConfig) {
 		.Ok(stream) => .Ok(Transport.Tls(stream))
 		.Err(e) => {
@@ -203,7 +213,11 @@ def Client {
 		// Handshake: RESP3 HELLO or RESP2 AUTH.
 		if opts.protocol == 3 {
 			let helloRes = if opts.password.Len() > 0 {
-				let user = if opts.username.Len() > 0 { opts.username } else { "default" }
+				let user = if opts.username.Len() > 0 {
+					opts.username
+				} else {
+					"default"
+				}
 				client.HelloAuth(3, user, opts.password)
 			} else {
 				client.Hello(3)
@@ -218,7 +232,11 @@ def Client {
 				}
 			}
 		} else if opts.password.Len() > 0 {
-			let authRes = if opts.username.Len() > 0 { client.AuthUser(opts.username, opts.password) } else { client.Auth(opts.password) }
+			let authRes = if opts.username.Len() > 0 {
+				client.AuthUser(opts.username, opts.password)
+			} else {
+				client.Auth(opts.password)
+			}
 			match authRes {
 				.Ok(_) => {}
 				.Err(e) => {
@@ -292,7 +310,9 @@ def Client {
 	/// Sends raw encoded bytes over the underlying TCP stream, looping on partial writes.
 
 	fun SendAll(var self, payload: String) -> Unit ! RedisError {
-		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
 		match self.transport.WriteAll(payload.Bytes()) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
@@ -308,7 +328,9 @@ def Client {
 	/// `.Push` frames before the command reply. Use `ReadRawValue` to observe every frame.
 
 	pub fun ReadValue(var self) -> ^Value ! RedisError {
-		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
 		for true {
 			let val = try self.ReadRawValue()
 			match *val {
@@ -327,7 +349,9 @@ def Client {
 	/// Reads the next raw RESP value from the buffered stream without filtering attributes.
 
 	pub fun ReadRawValue(var self) -> ^Value ! RedisError {
-		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
 		for true {
 			match self.decoder.DecodeNext() {
 				.Ok(opt) => {
@@ -386,7 +410,9 @@ def Client {
 	/// or `Value.BulkError` so callers can inspect per-command outcomes without aborting the pipeline.
 
 	pub fun Pipeline(var self, cmds: List[Command]) -> List[^Value] ! RedisError {
-		if self.closed { return .Err(RedisError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
 		let sb = StringBuilder.New()
 		var i = 0
 		for i < cmds.Len() {
@@ -538,7 +564,9 @@ def Client {
 			cmd = cmd.Arg("XX")
 		}
 		let val = try self.Exec(cmd)
-		if val.IsNull() { return .Ok(false) }
+		if val.IsNull() {
+			return .Ok(false)
+		}
 		try ExpectOk(val)
 		.Ok(true)
 	}
@@ -546,7 +574,9 @@ def Client {
 	/// Executes `DEL <keys...>` and returns the number of keys removed.
 
 	pub fun Del(var self, keys: List[String]) -> I64 ! RedisError {
-		if keys.Len() == 0 { return .Ok(0) }
+		if keys.Len() == 0 {
+			return .Ok(0)
+		}
 		let cmd = Command.New("DEL").Args(keys)
 		let val = try self.Exec(cmd)
 		ExpectInt(val, "DEL")
@@ -576,7 +606,9 @@ def Client {
 	/// Executes `EXISTS <keys...>` and returns the count of existing keys.
 
 	pub fun Exists(var self, keys: List[String]) -> I64 ! RedisError {
-		if keys.Len() == 0 { return .Ok(0) }
+		if keys.Len() == 0 {
+			return .Ok(0)
+		}
 		let cmd = Command.New("EXISTS").Args(keys)
 		let val = try self.Exec(cmd)
 		ExpectInt(val, "EXISTS")
@@ -627,7 +659,9 @@ def Client {
 	/// Executes `HSET <key> <field1> <val1> ...` for all entries in `fields`.
 
 	pub fun HSetMany(var self, key: String, fields: Map[String, String]) -> I64 ! RedisError {
-		if fields.Len() == 0 { return .Ok(0) }
+		if fields.Len() == 0 {
+			return .Ok(0)
+		}
 		var cmd = Command.New("HSET").Arg(key)
 		for k, v in fields {
 			cmd = cmd.Arg(k).Arg(v)
@@ -646,7 +680,9 @@ def Client {
 	/// Executes `HDEL <key> <fields...>` and returns the number of fields removed.
 
 	pub fun HDel(var self, key: String, fields: List[String]) -> I64 ! RedisError {
-		if fields.Len() == 0 { return .Ok(0) }
+		if fields.Len() == 0 {
+			return .Ok(0)
+		}
 		let cmd = Command.New("HDEL").Arg(key).Args(fields)
 		let val = try self.Exec(cmd)
 		ExpectInt(val, "HDEL")
@@ -712,7 +748,9 @@ def Client {
 	/// Executes `MGET <keys...>` and returns one optional string per key.
 
 	pub fun MGet(var self, keys: List[String]) -> List[?String] ! RedisError {
-		if keys.Len() == 0 { return .Ok([]) }
+		if keys.Len() == 0 {
+			return .Ok([])
+		}
 		let cmd = Command.New("MGET").Args(keys)
 		let val = try self.Exec(cmd)
 		ExpectOptionalStringList(val, "MGET")
@@ -788,7 +826,9 @@ def Client: Close {
 fun ExpectOk(val: ^Value) -> Unit ! RedisError {
 	match val.AsString() {
 		.Some(s) => {
-			if s == "OK" { return .Ok(.()) }
+			if s == "OK" {
+				return .Ok(.())
+			}
 			.Err(RedisError.TypeMismatch("expected OK reply, got: " + s))
 		}
 		.None => .Err(RedisError.TypeMismatch("expected OK string reply, got " + val.TypeName()))
@@ -803,7 +843,9 @@ fun ExpectString(val: ^Value, cmd: String) -> String ! RedisError {
 }
 
 fun ExpectOptionalString(val: ^Value, cmd: String) -> ?String ! RedisError {
-	if val.IsNull() { return .Ok(.None) }
+	if val.IsNull() {
+		return .Ok(.None)
+	}
 	match val.AsString() {
 		.Some(s) => .Ok(.Some(s))
 		.None => .Err(RedisError.TypeMismatch(cmd + ": expected string or null reply, got " + val.TypeName()))

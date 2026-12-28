@@ -58,11 +58,19 @@ pub struct Pool {
 def Pool {
 	/// Opens a new connection pool, dialing and `PING`-checking one initial connection.
 	pub fun Open(opts: PoolOptions) -> Pool ! RedisError {
-		let maxOpen = if opts.maxOpen == 0 { DEFAULT_MAX_OPEN } else { opts.maxOpen }
+		let maxOpen = if opts.maxOpen == 0 {
+			DEFAULT_MAX_OPEN
+		} else {
+			opts.maxOpen
+		}
 		if maxOpen < 1 || maxOpen > 1024 {
 			return .Err(RedisError.InvalidArgument("pool maxOpen must be in 1..1024"))
 		}
-		let waitMs = if opts.waitTimeoutMs == 0 { DEFAULT_WAIT_TIMEOUT_MS } else { opts.waitTimeoutMs }
+		let waitMs = if opts.waitTimeoutMs == 0 {
+			DEFAULT_WAIT_TIMEOUT_MS
+		} else {
+			opts.waitTimeoutMs
+		}
 		if waitMs < 0 {
 			return .Err(RedisError.InvalidArgument("pool waitTimeoutMs must be non-negative"))
 		}
@@ -95,10 +103,12 @@ def Pool {
 	/// Acquires a permit, waiting up to `waitTimeoutMs` if all connections are in use.
 	fun AcquirePermit(self) -> Unit ! RedisError {
 		let closed = box false
-		self.state.mu.With((s) => {
+		self.state.mu.With { s =>
 			*closed = s.closed
-		})
-		if *closed { return .Err(RedisError.Closed("pool is closed")) }
+		}
+		if *closed {
+			return .Err(RedisError.Closed("pool is closed"))
+		}
 
 		// Fast path: non-blocking acquire.
 		if let .Ok(_) = self.state.permits.TryRecv() {
@@ -127,7 +137,7 @@ def Pool {
 	fun Checkout(self) -> ^Client ! RedisError {
 		let closed = box false
 		let existing = box Option[^Client].None
-		self.state.mu.With((s) => {
+		self.state.mu.With { s =>
 			if s.closed {
 				*closed = true
 				return
@@ -144,17 +154,19 @@ def Pool {
 				}
 				c.Close()
 			}
-		})
-		if *closed { return .Err(RedisError.Closed("pool is closed")) }
+		}
+		if *closed {
+			return .Err(RedisError.Closed("pool is closed"))
+		}
 		if let .Some(c) = *existing {
 			return .Ok(c)
 		}
 		match Client.ConnectWithOptions(self.state.opts.client) {
 			.Ok(c) => .Ok(box c)
 			.Err(e) => {
-				self.state.mu.With((s) => {
+				self.state.mu.With { s =>
 					s.inUse -= 1
-				})
+				}
 				.Err(e)
 			}
 		}
@@ -164,14 +176,14 @@ def Pool {
 	fun Release(self, conn: ^Client) {
 		let keep = conn.IsHealthy()
 		let discarded = box false
-		self.state.mu.With((s) => {
+		self.state.mu.With { s =>
 			s.inUse -= 1
 			if !s.closed && keep {
 				s.idle.Push(conn)
 			} else {
 				*discarded = true
 			}
-		})
+		}
 		if *discarded {
 			conn.Close()
 		}
@@ -196,17 +208,17 @@ def Pool {
 
 	/// Executes an arbitrary Redis command on a pooled connection.
 	pub fun Do(self, args: List[String]) -> ^Value ! RedisError {
-		self.WithClient[^Value]((c) => c.Do(args))
+		self.WithClient[^Value](c => c.Do(args))
 	}
 
 	/// Executes a `Command` on a pooled connection.
 	pub fun Exec(self, cmd: Command) -> ^Value ! RedisError {
-		self.WithClient[^Value]((c) => c.Exec(cmd))
+		self.WithClient[^Value](c => c.Exec(cmd))
 	}
 
 	/// Executes a pipeline batch on a single pooled connection.
 	pub fun Pipeline(self, cmds: List[Command]) -> List[^Value] ! RedisError {
-		self.WithClient[List[^Value]]((c) => c.Pipeline(cmds))
+		self.WithClient[List[^Value]](c => c.Pipeline(cmds))
 	}
 
 	/// Returns a snapshot of pool statistics.
@@ -218,7 +230,7 @@ def Pool {
 			maxOpen: self.state.opts.maxOpen
 			closed: false
 		}
-		self.state.mu.With((s) => {
+		self.state.mu.With { s =>
 			let idle = s.idle.Len()
 			*out = PoolStats{
 				open: idle + s.inUse
@@ -227,22 +239,24 @@ def Pool {
 				maxOpen: self.state.opts.maxOpen
 				closed: s.closed
 			}
-		})
+		}
 		*out
 	}
 
 	/// Closes the pool and all currently idle connections (idempotent).
 	pub fun Close(self) {
 		let toClose: List[^Client] = []
-		self.state.mu.With((s) => {
-			if s.closed { return }
+		self.state.mu.With { s =>
+			if s.closed {
+				return
+			}
 			s.closed = true
 			for s.idle.Len() > 0 {
 				if let .Some(c) = s.idle.Pop() {
 					toClose.Push(c)
 				}
 			}
-		})
+		}
 		var i = 0
 		for i < toClose.Len() {
 			toClose[i].Close()
