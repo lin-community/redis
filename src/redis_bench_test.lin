@@ -155,6 +155,138 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		b.Keep(got)
 	}
 	tr.Close()
-	listener.Close()
 	_ = serverTask.Join()
+	listener.Close()
+}
+
+@Bench
+fun BenchEncodeCommandSet1KBInto(b: ^testing.Bench) {
+	let value = BenchPayload(1024)
+	let cmd = Command.New("SET").Arg("bench:key").Arg(value)
+	let out = List[U8].WithCapacity(2048)
+	cmd.EncodeInto(out)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		cmd.EncodeInto(out)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchDecodeBulk1KBInto(b: ^testing.Bench) {
+	let value = BenchPayload(1024)
+	let wire = Encode(box Value.BulkString(value))
+	let dec = box Decoder.New()
+	let dst = List[U8].WithCapacity(2048)
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		(*dec).Clear()
+		(*dec).Feed(wire.Bytes())
+		match (*dec).DecodeReplyInto(dst) {
+			.Ok(opt) => b.Keep(opt == .Some(true))
+			.Err(_) => b.Keep(false)
+		}
+	}
+}
+
+@Bench
+fun BenchDecodeLongLine1KB(b: ^testing.Bench) {
+	let line = "+" + BenchPayload(1024) + "\r\n"
+	let dec = box Decoder.New()
+	let dst = List[U8].WithCapacity(2048)
+	b.SetBytes(line.Len())
+	b.Iter { =>
+		(*dec).Clear()
+		(*dec).Feed(line.Bytes())
+		match (*dec).DecodeReplyInto(dst) {
+			.Ok(opt) => b.Keep(opt == .Some(true))
+			.Err(_) => b.Keep(false)
+		}
+	}
+}
+
+@Bench
+fun BenchClientGetInto1KB(b: ^testing.Bench) {
+	let stateMu = NewSmartMockRedisState()
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = match srv.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p as I64
+		.Err(_) => panic "bench: server start failed"
+	}
+	let cli = box (match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(_) => panic "bench: connect failed"
+	})
+	let payload = BenchPayload(1024)
+	_ = (*cli).Set("bench:k1", payload)
+	let dst = List[U8].WithCapacity(2048)
+	b.SetBytes(1024)
+	b.Iter { =>
+		match (*cli).GetInto("bench:k1", dst) {
+			.Ok(hit) => b.Keep(hit)
+			.Err(_) => b.Keep(false)
+		}
+	}
+	(*cli).Close()
+	srv.Shutdown()
+}
+
+@Bench
+fun BenchClientPipeline16xSet1KB(b: ^testing.Bench) {
+	let stateMu = NewSmartMockRedisState()
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = match srv.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p as I64
+		.Err(_) => panic "bench: server start failed"
+	}
+	let cli = box (match Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(_) => panic "bench: connect failed"
+	})
+	let payload = BenchPayload(1024)
+	let cmds = List[Command].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		cmds.Push(Command.New("SET").Arg("bench:p:" + i.ToString()).Arg(payload))
+		i += 1
+	}
+	let cmdSlice = cmds.AsSlice()
+	let replies = List[^Value].WithCapacity(16)
+	b.SetBytes(16 * 1024)
+	b.Iter { =>
+		match (*cli).PipelineInto(cmdSlice, replies) {
+			.Ok(_) => b.Keep(replies.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	(*cli).Close()
+	srv.Shutdown()
+}
+
+@Bench
+fun BenchPoolWithClientPing(b: ^testing.Bench) {
+	let stateMu = NewSmartMockRedisState()
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = match srv.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p as I64
+		.Err(_) => panic "bench: server start failed"
+	}
+	var copts = Options.Default()
+	copts.host = "127.0.0.1"
+	copts.port = port
+	var popts = PoolOptions.Default()
+	popts.client = copts
+	popts.maxOpen = 4
+	let pool = match Pool.Open(popts) {
+		.Ok(p) => p
+		.Err(_) => panic "bench: pool open failed"
+	}
+	b.Iter { =>
+		match pool.WithClient[String](c => c.Ping()) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	pool.Close()
+	srv.Shutdown()
 }

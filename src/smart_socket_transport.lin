@@ -86,28 +86,24 @@ def RespSliceCursor {
 		} else {
 			total
 		}
-		var i = start
-		for i < maxAllowed {
-			let b = self.data[i]
-			if b == b'\r' {
-				if i - start > MAX_LINE_LEN {
+		let idx = FindCrOrLfSlice(self.data, start, maxAllowed)
+		if idx < maxAllowed {
+			if self.data[idx] == b'\r' {
+				if idx - start > MAX_LINE_LEN {
 					return .Err(RedisError.Protocol("RESP line exceeds maximum length"))
 				}
-				if total - i < 2 {
+				if total - idx < 2 {
 					return .Ok(.None)
 				}
-				if self.data[i + 1] != b'\n' {
+				if self.data[idx + 1] != b'\n' {
 					return .Err(RedisError.Protocol("expected LF after CR in RESP line"))
 				}
-				self.pos = i + 2
-				return .Ok(.Some(.(start, i)))
+				self.pos = idx + 2
+				return .Ok(.Some(.(start, idx)))
 			}
-			if b == b'\n' {
-				return .Err(RedisError.Protocol("unexpected bare LF without CR in RESP line"))
-			}
-			i += 1
+			return .Err(RedisError.Protocol("unexpected bare LF without CR in RESP line"))
 		}
-		if i - start > MAX_LINE_LEN {
+		if maxAllowed - start > MAX_LINE_LEN {
 			return .Err(RedisError.Protocol("RESP line exceeds maximum length"))
 		}
 		.Ok(.None)
@@ -125,6 +121,19 @@ def RespSliceCursor {
 	}
 
 	fun ReadStrictI64Line(var self, errLabel: String) -> ?I64 ! RedisError {
+		let total = self.data.Len()
+		let start = self.pos
+		if start >= total {
+			return .Ok(.None)
+		}
+		let fast = ParseStrictI64LineFast(self.data, start, total)
+		if fast.status == 1 {
+			self.pos = fast.nextPos
+			return .Ok(.Some(fast.value))
+		}
+		if fast.status == 0 {
+			return .Ok(.None)
+		}
 		let r = match try self.ReadLineRange() {
 			.Some(v) => v
 			.None => return .Ok(.None)

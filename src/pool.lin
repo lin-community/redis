@@ -2,7 +2,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import std.time
+import core.atomic
 
 const DEFAULT_MAX_OPEN: I64 = 8
 const DEFAULT_WAIT_TIMEOUT_MS: I64 = 2000
@@ -40,8 +40,14 @@ struct PoolInner {
 	closed: Bool
 }
 
+struct PoolCheckout {
+	closed: Bool
+	client: ?^Client
+}
+
 struct PoolState {
 	opts: PoolOptions
+	closedFlag: ^atomic.Bool
 	permits: Channel[I64]
 	mu: Mutex[PoolInner]
 }
@@ -96,17 +102,19 @@ def Pool {
 
 		let idle: List[^Client] = [box initial]
 		let inner = PoolInner{ idle: idle; inUse: 0; closed: false }
-		let state = box PoolState{ opts: normalized; permits: permits; mu: Mutex[PoolInner].New(inner) }
+		let state = box PoolState{
+			opts: normalized
+			closedFlag: box atomic.Bool.New(false)
+			permits: permits
+			mu: Mutex[PoolInner].New(inner)
+		}
 		.Ok(Pool{ state: state })
 	}
 
-	/// Acquires a permit, waiting up to `waitTimeoutMs` if all connections are in use.
+	/// Acquires a permit using a lock-free closed check, non-blocking fast path,
+	/// and event-driven channel timeout wait (zero sleep polling).
 	fun AcquirePermit(self) -> Unit ! RedisError {
-		let closed = box false
-		self.state.mu.With { s =>
-			*closed = s.closed
-		}
-		if *closed {
+		if self.state.closedFlag.Load() {
 			return .Err(RedisError.Closed("pool is closed"))
 		}
 
@@ -116,31 +124,31 @@ def Pool {
 		}
 
 		let waitMs = self.state.opts.waitTimeoutMs
-		let start = time.Instant.Now()
-		for true {
-			if let .Ok(_) = self.state.permits.TryRecv() {
-				return .Ok(.())
-			}
-			if start.Elapsed().AsMillis() >= waitMs {
-				// One final non-blocking attempt before reporting exhaustion.
-				if let .Ok(_) = self.state.permits.TryRecv() {
-					return .Ok(.())
-				}
-				return .Err(RedisError.Busy("connection pool exhausted"))
-			}
-			time.SleepMillis(1)
+		if waitMs == 0 {
+			return .Err(RedisError.Busy("connection pool exhausted"))
 		}
-		.Err(RedisError.Busy("connection pool exhausted"))
+		match self.state.permits.RecvTimeoutMs(waitMs) {
+			.Ok(_) => {
+				if self.state.closedFlag.Load() {
+					_ = self.state.permits.TrySend(1)
+					return .Err(RedisError.Closed("pool is closed"))
+				}
+				.Ok(.())
+			}
+			_ => {
+				if self.state.closedFlag.Load() {
+					return .Err(RedisError.Closed("pool is closed"))
+				}
+				.Err(RedisError.Busy("connection pool exhausted"))
+			}
+		}
 	}
 
 	/// Checks out an idle healthy client or dials a new one. Caller must hold a permit.
 	fun Checkout(self) -> ^Client ! RedisError {
-		let closed = box false
-		let existing = box Option[^Client].None
-		self.state.mu.With { s =>
+		let res = self.state.mu.With { s =>
 			if s.closed {
-				*closed = true
-				return
+				return PoolCheckout{ closed: true; client: .None }
 			}
 			s.inUse += 1
 			for s.idle.Len() > 0 {
@@ -149,16 +157,16 @@ def Pool {
 					.None => break
 				}
 				if c.IsHealthy() {
-					*existing = .Some(c)
-					return
+					return PoolCheckout{ closed: false; client: .Some(c) }
 				}
 				c.Close()
 			}
+			PoolCheckout{ closed: false; client: .None }
 		}
-		if *closed {
+		if res.closed {
 			return .Err(RedisError.Closed("pool is closed"))
 		}
-		if let .Some(c) = *existing {
+		if let .Some(c) = res.client {
 			return .Ok(c)
 		}
 		match Client.ConnectWithOptions(self.state.opts.client) {
@@ -175,16 +183,16 @@ def Pool {
 	/// Returns a client to the pool (or closes it if unhealthy or pool closed) and releases its permit.
 	fun Release(self, conn: ^Client) {
 		let keep = conn.IsHealthy()
-		let discarded = box false
-		self.state.mu.With { s =>
+		let discarded = self.state.mu.With { s =>
 			s.inUse -= 1
 			if !s.closed && keep {
 				s.idle.Push(conn)
+				false
 			} else {
-				*discarded = true
+				true
 			}
 		}
-		if *discarded {
+		if discarded {
 			conn.Close()
 		}
 		_ = self.state.permits.TrySend(1)
@@ -223,28 +231,22 @@ def Pool {
 
 	/// Returns a snapshot of pool statistics.
 	pub fun Stats(self) -> PoolStats {
-		let out = box PoolStats{
-			open: 0
-			idle: 0
-			inUse: 0
-			maxOpen: self.state.opts.maxOpen
-			closed: false
-		}
+		let maxOpen = self.state.opts.maxOpen
 		self.state.mu.With { s =>
 			let idle = s.idle.Len()
-			*out = PoolStats{
+			PoolStats{
 				open: idle + s.inUse
 				idle: idle
 				inUse: s.inUse
-				maxOpen: self.state.opts.maxOpen
+				maxOpen: maxOpen
 				closed: s.closed
 			}
 		}
-		*out
 	}
 
 	/// Closes the pool and all currently idle connections (idempotent).
 	pub fun Close(self) {
+		self.state.closedFlag.Store(true)
 		let toClose: List[^Client] = []
 		self.state.mu.With { s =>
 			if s.closed {

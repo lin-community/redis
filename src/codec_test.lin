@@ -804,3 +804,73 @@ fun TestRespAllocationBombsCrlfSmugglingAndResp3Torture(t: ^testing.Test) {
 	let pushVal = t.AssertOk(Decode(">2\r\n+pubsub\r\n+hi\r\n"))
 	t.Equal((pushVal.AsArray() ?? []).Len(), 2, "RESP3 > push")
 }
+
+@Test
+fun TestZeroAllocEncodeIntoAndDecodeReplyInto(t: ^testing.Test) {
+	// EncodeCommandInto / Command.EncodeInto / EncodePipelineInto match EncodeCommand byte-for-byte.
+	let out = List[U8].WithCapacity(256)
+	let cmd1 = Command.New("SET").Arg("k1").Arg("hello\r\nworld")
+	let cmd2 = Command.New("GET").Arg("k1")
+	cmd1.EncodeInto(out)
+	t.Equal(String.FromBytes(out.AsSlice()), cmd1.Encode())
+
+	let cmds: List[Command] = [cmd1, cmd2]
+	EncodePipelineInto(out, cmds.AsSlice())
+	t.Equal(String.FromBytes(out.AsSlice()), cmd1.Encode() + cmd2.Encode())
+
+	// Decoder.DecodeReplyInto: bulk string, simple string, empty bulk, RESP2 null, RESP3 null,
+	// server error (-ERR / !ERR), incomplete streaming, type mismatch, and SWAR long line.
+	var dec = Decoder.New()
+	let dst = List[U8].WithCapacity(128)
+	let longLine = "+" + "abcdefghij".Repeat(120) + "\r\n"
+	dec.FeedString("$5\r\nhello\r\n+OK\r\n$0\r\n\r\n$-1\r\n_\r\n-ERR denied\r\n!8\r\nOOM fail\r\n" + longLine)
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(true))
+	t.Equal(String.FromBytes(dst.AsSlice()), "hello")
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(true))
+	t.Equal(String.FromBytes(dst.AsSlice()), "OK")
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(true))
+	t.Equal(dst.Len(), 0)
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(false))
+	t.Equal(dst.Len(), 0)
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(false))
+
+	match dec.DecodeReplyInto(dst) {
+		.Err(e) => {
+			t.Assert(e.kind == .Server)
+			t.Equal(e.code, "ERR")
+		}
+		_ => t.Fail("expected Server error for -ERR")
+	}
+	match dec.DecodeReplyInto(dst) {
+		.Err(e) => {
+			t.Assert(e.kind == .Server)
+			t.Equal(e.code, "OOM")
+		}
+		_ => t.Fail("expected Server error for !ERR")
+	}
+
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(true))
+	t.Equal(dst.Len(), 1200)
+	t.Equal(dec.Buffered(), 0)
+
+	// Incomplete frame preserves cursor until remainder arrives.
+	dec.FeedString("$6\r\nabc")
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .None)
+	dec.FeedString("def\r\n")
+	t.Equal(t.AssertOk(dec.DecodeReplyInto(dst)), .Some(true))
+	t.Equal(String.FromBytes(dst.AsSlice()), "abcdef")
+
+	// Non-string reply returns TypeMismatch without corrupting cursor.
+	dec.FeedString(":42\r\n")
+	match dec.DecodeReplyInto(dst) {
+		.Err(e) => t.Assert(e.kind == .TypeMismatch)
+		_ => t.Fail("expected TypeMismatch for integer reply")
+	}
+	let intVal = t.AssertOk(dec.DecodeNext())
+	t.Equal((intVal ?? box Value.Null).AsInt() ?? 0, 42)
+}

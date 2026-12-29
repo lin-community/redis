@@ -21,10 +21,29 @@
 - **纯 Lin 边界**
   - 零 FFI、零 C 绑定、零外部进程，仅依赖纯 Lin 标准库与纯 Lin 包 `lin-community/tls`。离线测试套件覆盖回环 TCP/IPv6、自签 Ed25519 CA 的真实 TLS 1.3 握手、证书/主机名拒绝以及 `--race` 测试。
 
-## 近期变更（`0.2.4`）
+## 近期变更（`0.2.7`）
 
-- 适配 Lin `>=0.22.0`，将 `lin-community/tls` 升级为 `>=0.5.0`，清零编译告警。
-- 在 `src/codec.lin` 中新增单遍 RESP 整数解析、混合 SIMD CRLF 扫描与预分配命令/管道编码。
+- 将 `Decoder` 与 `RespSliceCursor` 中的 CRLF 扫描升级为 `@NoGC` 64 位 SWAR（`core.mem.ReadUnaligned[U64]`）与单遍 `@NoGC` 整数行解析，并实现 `Decoder.MaybeCompact` 原地零分配压缩。
+- 新增零分配缓冲复用 API：`EncodeCommandInto`、`AppendCommandBytes`、`EncodePipelineInto`、`Command.EncodeInto`、`Decoder.DecodeReplyInto`、`Client.ReadReplyInto`、`Client.GetInto` 与 `Client.PipelineInto`。
+- `Client.Do`、`Client.Set` 与 `Client.Pipeline` / `PipelineInto` 复用实例级 `writeBuf`，对含 `>= 512 B` 参数的管道批次采用 `WriteAllVectored`（`writev`）零拷贝聚集写入。
+- 降低 `Pool` 锁竞争与堆分配：无锁 `atomic.Bool` 关闭检查、消除借还路径上全部 4 次 `box` 分配，并以事件驱动 `Channel.RecvTimeoutMs` 替代 1 ms 轮询休眠。
+
+## 性能基准
+
+测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`：
+
+| 基准 | 中位数 | 吞吐 | B/op | allocs/op | 说明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `BenchEncodeCommandSet1KB` | 548.3 ns | 1.80 GB/s | 1.3 KB | 2 | 分配 `String` 编码 |
+| `BenchEncodeCommandSet1KBInto` | **383.6 ns** | **2.58 GB/s** | **0 B** | **0** | **1.43×** 提速，零分配 `EncodeInto` |
+| `BenchDecodeBulk1KB` | 456.2 ns | 2.11 GB/s | 1.0 KB | 2 | 装箱 `Value` 解码 |
+| `BenchDecodeBulk1KBInto` | **201.7 ns** | **4.77 GB/s** | **0 B** | **0** | **2.26×** 提速，零分配 `DecodeReplyInto` |
+| `BenchDecodeLongLine1KB` | **630.0 ns** | **1.52 GB/s** | **0 B** | **0** | `@NoGC` 64 位 SWAR `\r\n` 扫描 |
+| `BenchRespClientProtocolDecode` | **552.8 ns** | **1.74 GB/s** | 1.0 KB | 2 | `0.2.6` 基线为 `589.5 ns`（`1.63 GB/s`） |
+| `BenchDecodeArray32Bulk` | 6.8 us | 33.4 MB/s | 2.0 KB | 46 | 32 元素混合数组 |
+| `BenchClientGetInto1KB` | **39.2 us** | 24.9 MB/s | 2.8 KB | 12 | 回环 TCP 全往返 |
+| `BenchClientPipeline16xSet1KB` | **114.8 us** | **136.1 MB/s** | 26.7 KB | 282 | `7.2 us/op`（`WriteAllVectored` 聚集写） |
+| `BenchPoolWithClientPing` | **37.8 us** | - | 403 B | 13 | 低竞争 `Pool` 回环 |
 
 ## 安装
 
@@ -32,7 +51,7 @@
 
 ```toml
 [dependencies]
-"lin-community/redis" = "0.2.4"
+"lin-community/redis" = "0.2.7"
 ```
 
 要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`、`lin-community/smart-socket ^0.2.3`。

@@ -220,3 +220,48 @@ fun TestRedisConcurrent8CoroutinePoolRaceStress(t: ^testing.Test) {
 	let finalVal = t.AssertOk(pool.Do(["GET", "race:global_counter"]))
 	t.Equal(finalVal.AsInt() ?? 0, 96, "global INCR counter must equal exactly 96 under 8-coroutine race")
 }
+
+@Test
+fun TestClientGetIntoAndVectoredPipelineIntoLoopback(t: ^testing.Test) {
+	let stateMu = NewSmartMockRedisState()
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = t.AssertOk(Client.Connect("127.0.0.1", port))
+	defer {
+		cli.Close()
+	}
+
+	// Scatter-gather WriteAllVectored PipelineInto with large (>= 64 KiB) CRLF-containing values + small commands.
+	let bigA = "A0123456789\r\n".Repeat(5000) // ~65 KiB
+	let bigB = "B9876543210\r\n".Repeat(100) // ~1.3 KiB
+	let cmds: List[Command] = [
+		Command.New("SET").Arg("pipe:bigA").Arg(bigA),
+		Command.New("SET").Arg("pipe:small").Arg("ok-val"),
+		Command.New("SET").Arg("pipe:bigB").Arg(bigB),
+		Command.New("GET").Arg("pipe:bigA"),
+		Command.New("GET").Arg("pipe:bigB"),
+	]
+	let replies = List[^Value].WithCapacity(8)
+	t.AssertOk(cli.PipelineInto(cmds.AsSlice(), replies))
+	t.Equal(replies.Len(), 5)
+	t.Equal(replies[0].AsString() ?? "", "OK")
+	t.Equal(replies[1].AsString() ?? "", "OK")
+	t.Equal(replies[2].AsString() ?? "", "OK")
+	t.Equal(replies[3].AsString() ?? "", bigA)
+	t.Equal(replies[4].AsString() ?? "", bigB)
+
+	// Zero-alloc Client.GetInto reusing dst across hit, large hit, and miss.
+	let dst = List[U8].WithCapacity(128)
+	t.Assert(t.AssertOk(cli.GetInto("pipe:small", dst)))
+	t.Equal(String.FromBytes(dst.AsSlice()), "ok-val")
+
+	t.Assert(t.AssertOk(cli.GetInto("pipe:bigA", dst)))
+	t.Equal(String.FromBytes(dst.AsSlice()), bigA)
+
+	t.Assert(!t.AssertOk(cli.GetInto("pipe:nonexistent", dst)))
+	t.Equal(dst.Len(), 0)
+}

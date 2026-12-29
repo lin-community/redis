@@ -91,9 +91,14 @@ def SetOptions {
 	}
 }
 
+const CLIENT_WRITE_BUF_INIT: I64 = 1024
+const CLIENT_WRITE_BUF_MAX_RETAIN: I64 = 65536
+const PIPELINE_VECTORED_ARG_THRESHOLD: I64 = 512
+
 pub struct Client {
 	transport: Transport
 	decoder: Decoder
+	writeBuf: List[U8] = []
 	closed: Bool
 	healthy: Bool
 	protocol: I64
@@ -205,6 +210,7 @@ def Client {
 		var client = Client{
 			transport: transport
 			decoder: Decoder.New()
+			writeBuf: List[U8].WithCapacity(CLIENT_WRITE_BUF_INIT)
 			closed: false
 			healthy: true
 			protocol: 2
@@ -271,6 +277,7 @@ def Client {
 		Client{
 			transport: transport
 			decoder: Decoder.New()
+			writeBuf: List[U8].WithCapacity(CLIENT_WRITE_BUF_INIT)
 			closed: false
 			healthy: true
 			protocol: 2
@@ -307,18 +314,26 @@ def Client {
 		self.transport.SetWriteTimeoutMs(ms)
 	}
 
-	/// Sends raw encoded bytes over the underlying TCP stream, looping on partial writes.
+	/// Sends raw encoded bytes over the underlying transport, looping on partial writes.
 
-	fun SendAll(var self, payload: String) -> Unit ! RedisError {
+	fun SendSlice(var self, payload: Slice[U8]) -> Unit ! RedisError {
 		if self.closed {
 			return .Err(RedisError.Closed("connection is closed"))
 		}
-		match self.transport.WriteAll(payload.Bytes()) {
+		match self.transport.WriteAll(payload) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.healthy = false
 				.Err(RedisError.Io(e.ToString()))
 			}
+		}
+	}
+
+	fun MaybeShrinkWriteBuf(var self) {
+		if self.writeBuf.Len() > CLIENT_WRITE_BUF_MAX_RETAIN {
+			self.writeBuf = List[U8].WithCapacity(CLIENT_WRITE_BUF_INIT)
+		} else {
+			self.writeBuf.Clear()
 		}
 	}
 
@@ -333,6 +348,54 @@ def Client {
 				.Err(RedisError.Io(e.ToString()))
 			}
 		}
+	}
+
+	/// Reads the next bulk string, simple string, or null reply directly into caller-provided `dst`
+	/// without allocating a boxed `Value` or intermediate `String` (`0 B/op`, `0 allocs/op` once
+	/// `dst` has capacity). Skips leading RESP3 `.Attribute` and `.Push` frames automatically.
+	///
+	/// Returns `.Ok(true)` when string bytes were copied into `dst`, `.Ok(false)` on Null (`$-1`/`_`),
+	/// or `.Err(RedisError.Server)` on server error replies.
+	pub fun ReadReplyInto(var self, dst: List[U8]) -> Bool ! RedisError {
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
+		for true {
+			if self.decoder.Buffered() > 0 {
+				let peek = self.decoder.buf[self.decoder.pos]
+				if peek == b'|' || peek == b'>' {
+					_ = try self.ReadRawValue()
+					continue
+				}
+				match self.decoder.DecodeReplyInto(dst) {
+					.Ok(opt) => {
+						if let .Some(hasVal) = opt {
+							return .Ok(hasVal)
+						}
+					}
+					.Err(e) => {
+						if e.kind != .Server && e.kind != .TypeMismatch {
+							self.healthy = false
+						}
+						return .Err(e)
+					}
+				}
+			}
+			match self.decoder.ReadMore[Transport](var self.transport, DEFAULT_READ_CHUNK) {
+				.Ok(n) => {
+					if n == 0 {
+						self.healthy = false
+						return .Err(RedisError.Incomplete("connection closed by peer (EOF)"))
+					}
+				}
+				.Err(e) => {
+					self.healthy = false
+					return .Err(e)
+				}
+			}
+		}
+		self.healthy = false
+		.Err(RedisError.Incomplete("unexpected EOF"))
 	}
 
 	/// Reads the next RESP value from the buffered TCP stream.
@@ -396,14 +459,17 @@ def Client {
 
 	/// Executes an arbitrary Redis command given as a list of string tokens.
 	///
-	/// Server error replies (`-ERR ...`, `!...`) are converted into `.Err(RedisError{ kind: .Server })`.
+	/// Encodes directly into the client's reusable write buffer (zero encoding allocations)
+	/// and converts server error replies (`-ERR ...`, `!...`) into `.Err(RedisError{ kind: .Server })`.
 
 	pub fun Do(var self, args: List[String]) -> ^Value ! RedisError {
 		if args.Len() == 0 {
 			return .Err(RedisError.InvalidArgument("command argument list must not be empty"))
 		}
-		let wire = EncodeCommand(args)
-		try self.SendAll(wire)
+		EncodeCommandInto(self.writeBuf, args.AsSlice())
+		let sendRes = self.SendSlice(self.writeBuf.AsSlice())
+		self.MaybeShrinkWriteBuf()
+		try sendRes
 		let reply = try self.ReadValue()
 		if let .Some(err) = reply.IntoError() {
 			return .Err(err)
@@ -417,40 +483,142 @@ def Client {
 		self.Do(cmd.args)
 	}
 
-	/// Sends a batch of commands in a single write and reads one reply per command in order.
+	/// Sends a batch of commands and reads one reply per command into caller-provided `dst`.
+	///
+	/// Uses `WriteAllVectored` scatter-gather when any command argument is `>= 512` bytes
+	/// (avoiding copying large values into a scratch buffer) and single-buffer coalesced write
+	/// otherwise. Individual server error replies are preserved inside `dst`.
+	pub fun PipelineInto(var self, cmds: Slice[Command], dst: List[^Value]) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
+		dst.Clear()
+		let cmdCount = cmds.Len()
+		if cmdCount == 0 {
+			return .Ok(.())
+		}
+		var totalBytes: I64 = 0
+		var hasLargeArg = false
+		var largeCount: I64 = 0
+		var i: I64 = 0
+		for i < cmdCount {
+			let args = cmds[i].args
+			if args.Len() == 0 {
+				return .Err(RedisError.InvalidArgument("pipeline contains empty command"))
+			}
+			var k: I64 = 0
+			for k < args.Len() {
+				let alen = args[k].Len()
+				if alen >= PIPELINE_VECTORED_ARG_THRESHOLD {
+					hasLargeArg = true
+					largeCount += 1
+				}
+				k += 1
+			}
+			totalBytes += EstimateCommandWireLen(args)
+			i += 1
+		}
+		if hasLargeArg {
+			// Scatter-gather vectored write: encode small framing headers/args into `self.writeBuf`
+			// and reference large argument byte slices directly without copying them.
+			let hdr = self.writeBuf
+			hdr.Clear()
+			// Record header chunk spans `(start, end)` and external slice indices in parallel.
+			let segKinds = List[I64].WithCapacity(largeCount * 2 + 2)
+			let segStart = List[I64].WithCapacity(largeCount * 2 + 2)
+			let segEnd = List[I64].WithCapacity(largeCount * 2 + 2)
+			let extSlices = List[Slice[U8]].WithCapacity(largeCount)
+			var curHdrStart: I64 = 0
+			var ci: I64 = 0
+			for ci < cmdCount {
+				let args = cmds[ci].args
+				let an = args.Len()
+				hdr.Push(b'*')
+				AppendNonNegI64Bytes(hdr, an)
+				hdr.Push(b'\r')
+				hdr.Push(b'\n')
+				var ai: I64 = 0
+				for ai < an {
+					let arg = args[ai]
+					let ab = arg.Bytes()
+					hdr.Push(b'$')
+					AppendNonNegI64Bytes(hdr, ab.Len())
+					hdr.Push(b'\r')
+					hdr.Push(b'\n')
+					if ab.Len() >= PIPELINE_VECTORED_ARG_THRESHOLD {
+						if hdr.Len() > curHdrStart {
+							segKinds.Push(0)
+							segStart.Push(curHdrStart)
+							segEnd.Push(hdr.Len())
+						}
+						let extIdx = extSlices.Len()
+						extSlices.Push(ab)
+						segKinds.Push(1)
+						segStart.Push(extIdx)
+						segEnd.Push(0)
+						curHdrStart = hdr.Len()
+						hdr.Push(b'\r')
+						hdr.Push(b'\n')
+					} else {
+						if ab.Len() > 0 {
+							hdr.AppendSlice(ab)
+						}
+						hdr.Push(b'\r')
+						hdr.Push(b'\n')
+					}
+					ai += 1
+				}
+				ci += 1
+			}
+			if hdr.Len() > curHdrStart {
+				segKinds.Push(0)
+				segStart.Push(curHdrStart)
+				segEnd.Push(hdr.Len())
+			}
+			let hdrSlice = hdr.AsSlice()
+			let vecBufs = List[Slice[U8]].WithCapacity(segKinds.Len())
+			var si: I64 = 0
+			for si < segKinds.Len() {
+				if segKinds[si] == 0 {
+					vecBufs.Push(hdrSlice[segStart[si]..segEnd[si]])
+				} else {
+					vecBufs.Push(extSlices[segStart[si]])
+				}
+				si += 1
+			}
+			let sendRes = self.SendVectored(vecBufs.AsSlice())
+			self.MaybeShrinkWriteBuf()
+			try sendRes
+		} else {
+			self.writeBuf.Clear()
+			self.writeBuf.Reserve(totalBytes)
+			var j: I64 = 0
+			for j < cmdCount {
+				AppendCommandBytes(self.writeBuf, cmds[j].args.AsSlice())
+				j += 1
+			}
+			let sendRes = self.SendSlice(self.writeBuf.AsSlice())
+			self.MaybeShrinkWriteBuf()
+			try sendRes
+		}
+		dst.Reserve(cmdCount)
+		var r: I64 = 0
+		for r < cmdCount {
+			let val = try self.ReadValue()
+			dst.Push(val)
+			r += 1
+		}
+		.Ok(.())
+	}
+
+	/// Sends a batch of commands in a single coalesced or vectored write and reads one reply per command in order.
 	///
 	/// Individual server error replies are returned inside the result list as `Value.SimpleError`
 	/// or `Value.BulkError` so callers can inspect per-command outcomes without aborting the pipeline.
 
 	pub fun Pipeline(var self, cmds: List[Command]) -> List[^Value] ! RedisError {
-		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
-		}
-		var totalBytes: I64 = 0
-		var i = 0
-		for i < cmds.Len() {
-			if cmds[i].Len() == 0 {
-				return .Err(RedisError.InvalidArgument("pipeline contains empty command"))
-			}
-			totalBytes += EstimateCommandWireLen(cmds[i].args)
-			i += 1
-		}
-		if cmds.Len() > 0 {
-			let sb = StringBuilder.WithCapacity(totalBytes)
-			var j = 0
-			for j < cmds.Len() {
-				AppendCommandTo(sb, cmds[j].args)
-				j += 1
-			}
-			try self.SendAll(sb.Build())
-		}
 		let replies: List[^Value] = List[^Value].WithCapacity(cmds.Len())
-		var r = 0
-		for r < cmds.Len() {
-			let val = try self.ReadValue()
-			replies.Push(val)
-			r += 1
-		}
+		try self.PipelineInto(cmds.AsSlice(), replies)
 		.Ok(replies)
 	}
 
@@ -525,22 +693,52 @@ def Client {
 		ExpectOptionalString(val, "GET")
 	}
 
-	/// Executes `SET <key> <value>` using zero-copy vectored I/O on large payloads.
+	/// Executes `GET <key>` and writes the value bytes directly into caller-provided `dst`
+	/// (`0 B/op`, `0 allocs/op` once `dst` has sufficient capacity). Returns `false` when absent.
+	pub fun GetInto(var self, key: String, dst: List[U8]) -> Bool ! RedisError {
+		let wb = self.writeBuf
+		wb.Clear()
+		let kb = key.Bytes()
+		wb.Reserve(24 + kb.Len())
+		wb.AppendSlice(b"*2\r\n$3\r\nGET\r\n$")
+		AppendNonNegI64Bytes(wb, kb.Len())
+		wb.Push(b'\r')
+		wb.Push(b'\n')
+		if kb.Len() > 0 {
+			wb.AppendSlice(kb)
+		}
+		wb.Push(b'\r')
+		wb.Push(b'\n')
+		let sendRes = self.SendSlice(wb.AsSlice())
+		self.MaybeShrinkWriteBuf()
+		try sendRes
+		self.ReadReplyInto(dst)
+	}
+
+	/// Executes `SET <key> <value>` using reusable write buffer and zero-copy vectored I/O on large payloads.
 
 	pub fun Set(var self, key: String, value: String) -> Unit ! RedisError {
 		if value.Len() >= 256 {
-			let headSb = StringBuilder.WithCapacity(32 + key.Len())
-			headSb.Append("*3\r\n$3\r\nSET\r\n$")
-			headSb.AppendI64(key.Len())
-			headSb.Append("\r\n")
-			headSb.Append(key)
-			headSb.Append("\r\n$")
-			headSb.AppendI64(value.Len())
-			headSb.Append("\r\n")
-			let headStr = headSb.Build()
+			let wb = self.writeBuf
+			wb.Clear()
+			let kb = key.Bytes()
+			wb.Reserve(36 + kb.Len())
+			wb.AppendSlice(b"*3\r\n$3\r\nSET\r\n$")
+			AppendNonNegI64Bytes(wb, kb.Len())
+			wb.Push(b'\r')
+			wb.Push(b'\n')
+			if kb.Len() > 0 {
+				wb.AppendSlice(kb)
+			}
+			wb.AppendSlice(b"\r\n$")
+			AppendNonNegI64Bytes(wb, value.Len())
+			wb.Push(b'\r')
+			wb.Push(b'\n')
 			let crlf: Array[U8, 2] = [b'\r', b'\n']
-			let bufs: Array[Slice[U8], 3] = [headStr.Bytes(), value.Bytes(), crlf.AsSlice()]
-			try self.SendVectored(bufs[0..3])
+			let bufs: Array[Slice[U8], 3] = [wb.AsSlice(), value.Bytes(), crlf.AsSlice()]
+			let sendRes = self.SendVectored(bufs[0..3])
+			self.MaybeShrinkWriteBuf()
+			try sendRes
 			let val = try self.ReadValue()
 			if let .Some(err) = val.IntoError() {
 				return .Err(err)
