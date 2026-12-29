@@ -1,0 +1,451 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.testing
+import tls
+
+struct SmartMockRedisState {
+	kv: Map[String, String]
+	subs: Map[String, List[smart_socket.Session]]
+}
+
+fun NewSmartMockRedisState() -> Mutex[SmartMockRedisState] {
+	Mutex[SmartMockRedisState].New(SmartMockRedisState{ kv: [:]; subs: [:] })
+}
+
+fun WriteRespValue(sess: smart_socket.Session, val: ^Value, protoVer: I64) {
+	if let .Ok(sh) = EncodeValueShared(val, protoVer) {
+		_ = sess.WriteShared(sh)
+	}
+}
+
+fun HandleSmartMockRedis(stateMu: Mutex[SmartMockRedisState], sess: smart_socket.Session, req: ^Value) {
+	let items = match req.AsArray() {
+		.Some(arr) => arr
+		.None => {
+			WriteRespValue(sess, box Value.SimpleError("ERR expected command array"), 3)
+			return
+		}
+	}
+	if items.Len() == 0 {
+		WriteRespValue(sess, box Value.SimpleError("ERR empty command"), 3)
+		return
+	}
+	let cmd = (items[0].AsString() ?? "").ToAsciiUpper()
+
+	if cmd == "PING" {
+		if items.Len() >= 2 {
+			WriteRespValue(sess, box Value.BulkString(items[1].AsString() ?? ""), 3)
+		} else {
+			WriteRespValue(sess, box Value.SimpleString("PONG"), 3)
+		}
+		return
+	}
+	if cmd == "HELLO" {
+		let entries: List[MapEntry] = [
+			MapEntry{
+				key: box Value.BulkString("server")
+				value: box Value.BulkString("mock-smart-redis")
+			},
+			MapEntry{ key: box Value.BulkString("proto"); value: box Value.Integer(3) },
+		]
+		WriteRespValue(sess, box Value.Map(entries), 3)
+		return
+	}
+	if cmd == "SET" && items.Len() >= 3 {
+		let k = items[1].AsString() ?? ""
+		let v = items[2].AsString() ?? ""
+		stateMu.With { st => (*st).kv.Set(k, v) }
+		WriteRespValue(sess, box Value.SimpleString("OK"), 3)
+		return
+	}
+	if cmd == "GET" && items.Len() >= 2 {
+		let k = items[1].AsString() ?? ""
+		let found = stateMu.With(st => (*st).kv.Get(k))
+		match found {
+			.Some(v) => WriteRespValue(sess, box Value.BulkString(v), 3)
+			.None => WriteRespValue(sess, box Value.Null, 3)
+		}
+		return
+	}
+	if cmd == "INCR" && items.Len() >= 2 {
+		let k = items[1].AsString() ?? ""
+		let next = stateMu.With { st =>
+			let cur = match (*st).kv.Get(k) {
+				.Some(s) => ParseStrictI64(s) ?? 0
+				.None => 0
+			}
+			let nv = cur + 1
+			(*st).kv.Set(k, nv.ToString())
+			nv
+		}
+		WriteRespValue(sess, box Value.Integer(next), 3)
+		return
+	}
+	if cmd == "SUBSCRIBE" && items.Len() >= 2 {
+		var i: I64 = 1
+		for i < items.Len() {
+			let ch = items[i].AsString() ?? ""
+			stateMu.With { st =>
+				match (*st).subs.Get(ch) {
+					.Some(list) => list.Push(sess)
+					.None => (*st).subs.Set(ch, [sess])
+				}
+			}
+			// Send RESP3 Push confirmation
+			let pushItems: List[^Value] = [
+				box Value.BulkString("subscribe"),
+				box Value.BulkString(ch),
+				box Value.Integer(i),
+			]
+			WriteRespValue(sess, box Value.Push(pushItems), 3)
+			i += 1
+		}
+		return
+	}
+	if cmd == "PUBLISH" && items.Len() >= 3 {
+		let ch = items[1].AsString() ?? ""
+		let msg = items[2].AsString() ?? ""
+		let targets = stateMu.With { st =>
+			match (*st).subs.Get(ch) {
+				.Some(list) => {
+					let copy = List[smart_socket.Session].WithCapacity(list.Len())
+					var k: I64 = 0
+					for k < list.Len() {
+						copy.Push(list[k])
+						k += 1
+					}
+					copy
+				}
+				.None => List[smart_socket.Session].New()
+			}
+		}
+		let pushItems: List[^Value] = [
+			box Value.BulkString("message"), box Value.BulkString(ch), box Value.BulkString(msg),
+		]
+		let pushVal = box Value.Push(pushItems)
+		if let .Ok(pushShared) = EncodeValueShared(pushVal, 3) {
+			var k: I64 = 0
+			for k < targets.Len() {
+				_ = targets[k].WriteShared(pushShared)
+				k += 1
+			}
+		}
+		WriteRespValue(sess, box Value.Integer(targets.Len()), 3)
+		return
+	}
+	if cmd == "PUSH_V2" && items.Len() >= 3 {
+		let ch = items[1].AsString() ?? ""
+		let msg = items[2].AsString() ?? ""
+		let pushItems: List[^Value] = [
+			box Value.BulkString("message"), box Value.BulkString(ch), box Value.BulkString(msg),
+		]
+		WriteRespValue(sess, box Value.Array(pushItems), 2)
+		WriteRespValue(sess, box Value.SimpleString("OK"), 3)
+		return
+	}
+	WriteRespValue(sess, box Value.SimpleError("ERR unknown command " + cmd), 3)
+}
+
+@Test
+fun TestRespClientProtocolZeroCopyFraming(t: ^testing.Test) {
+	let proto = RespClientProtocolDefault()
+	let dec = proto.decode
+	let enc = proto.encode
+
+	// Encode RESP2 + RESP3 frames into a single sticky ReadBuffer and test byte-by-byte half-packet safety.
+	var wire = List[U8].New()
+	match enc(box Value.SimpleString("PONG"), var wire) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode SimpleString failed: " + e.ToString())
+			return
+		}
+	}
+	match enc(box Value.Integer(42), var wire) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode Integer failed: " + e.ToString())
+			return
+		}
+	}
+	let pushItems: List[^Value] = [
+		box Value.BulkString("message"),
+		box Value.BulkString("events"),
+		box Value.BulkString("hello-resp3"),
+	]
+	match enc(box Value.Push(pushItems), var wire) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode Push failed: " + e.ToString())
+			return
+		}
+	}
+	let mapEntries: List[MapEntry] = [
+		MapEntry{ key: box Value.BulkString("ok"); value: box Value.Boolean(true) },
+		MapEntry{ key: box Value.BulkString("pi"); value: box Value.Double(3.5) },
+	]
+	match enc(box Value.Map(mapEntries), var wire) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode Map failed: " + e.ToString())
+			return
+		}
+	}
+
+	var rb = smart_socket.ReadBuffer.New(32, 4096)
+	let raw = wire.AsSlice()
+	let decoded: List[^Value] = []
+	var i: I64 = 0
+	for i < raw.Len() {
+		_ = rb.Append(raw[i..i + 1])
+		for true {
+			match dec(var rb) {
+				.Ok(opt) => match opt {
+					.Some(v) => decoded.Push(v)
+					.None => break
+				}
+				.Err(e) => {
+					t.Fail("byte-by-byte decode failed at offset " + i.ToString() + ": " + e.ToString())
+					return
+				}
+			}
+		}
+		i += 1
+	}
+	t.Equal(decoded.Len(), 4, "decoded all 4 RESP2/RESP3 frames")
+	t.Equal(rb.ReadableLen(), 0, "ReadBuffer drained completely")
+	t.Equal(decoded[0].AsString() ?? "", "PONG", "frame 0 SimpleString")
+	t.Equal(decoded[1].AsInt() ?? 0, 42, "frame 1 Integer")
+	t.Assert(IsRespPushValue(decoded[2]), "frame 2 detected as Push")
+	match decoded[2].AsArray() {
+		.Some(arr) => {
+			t.Equal(arr.Len(), 3, "push len")
+			t.Equal(arr[2].AsString() ?? "", "hello-resp3", "push payload")
+		}
+		.None => t.Fail("expected push array")
+	}
+	match decoded[3].AsMap() {
+		.Some(entries) => {
+			t.Equal(entries.Len(), 2, "map len")
+			t.Assert(entries[0].value.AsBool() ?? false, "map bool true")
+		}
+		.None => t.Fail("expected map")
+	}
+
+	// Verify depth limit maps to LimitExceeded
+	let shallowDec = RespClientProtocol(1).decode
+	var deepBuf = smart_socket.ReadBuffer.New(32, 4096)
+	_ = deepBuf.Append(b"*1\r\n*1\r\n*1\r\n:1\r\n")
+	match shallowDec(var deepBuf) {
+		.Ok(_) => t.Fail("expected depth limit error")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded, "depth limit maps to LimitExceeded")
+	}
+}
+
+@Test
+fun TestRespSmartSocketPipelinedAndPubSubE2E(t: ^testing.Test) {
+	let stateMu = NewSmartMockRedisState()
+	var server = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("RespSocketServer.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	let pushCallbackCount = box atomic.I64.New(0)
+	var client = RespSocketClient.New(DEFAULT_MAX_DEPTH).WithPushHandler { _v =>
+		_ = (*pushCallbackCount).FetchAdd(1)
+	}
+	match client.Connect("127.0.0.1", port as I64) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("RespSocketClient.Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	// 1. Single PING & HELLO 3
+	match client.Exec(Command.New("PING")) {
+		.Ok(v) => t.Equal(v.AsString() ?? "", "PONG", "PING reply")
+		.Err(e) => t.Fail("PING failed: " + e.ToString())
+	}
+
+	// 2. SharedBytes pipelined batch (32 commands coalesced into one SharedBytes write)
+	let cmds: List[Command] = []
+	var i: I64 = 0
+	for i < 16 {
+		cmds.Push(Command.New("SET").Arg("pipe:" + i.ToString()).Arg("val:" + i.ToString()))
+		cmds.Push(Command.New("GET").Arg("pipe:" + i.ToString()))
+		i += 1
+	}
+	match client.Pipeline(cmds) {
+		.Ok(replies) => {
+			t.Equal(replies.Len(), 32, "pipeline returned 32 ordered replies")
+			var k: I64 = 0
+			for k < 16 {
+				t.Equal(replies[k * 2].AsString() ?? "", "OK", "pipeline SET OK")
+				t.Equal(replies[k * 2 + 1].AsString() ?? "", "val:" + k.ToString(), "pipeline GET match")
+				k += 1
+			}
+		}
+		.Err(e) => t.Fail("Pipeline failed: " + e.ToString())
+	}
+
+	// 3. Pub/Sub RESP3 Push routing (separate subscriber + publisher)
+	match client.Subscribe(["news"]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Subscribe failed: " + e.ToString())
+	}
+	match client.RecvPush(2000) {
+		.Ok(ack) => {
+			let arr = ack.AsArray() ?? []
+			t.Equal(arr.Len(), 3, "subscribe push ack len")
+			t.Equal(arr[0].AsString() ?? "", "subscribe", "subscribe push kind")
+			t.Equal(arr[1].AsString() ?? "", "news", "subscribe push channel")
+		}
+		.Err(e) => t.Fail("RecvPush subscribe ack failed: " + e.ToString())
+	}
+
+	var pubClient = RespSocketClient.New(DEFAULT_MAX_DEPTH)
+	match pubClient.Connect("127.0.0.1", port as I64) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("pubClient connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		pubClient.Close()
+	}
+
+	match pubClient.Publish("news", "breaking-smart-socket") {
+		.Ok(cnt) => t.Equal(cnt, 1, "publish delivered to 1 subscriber")
+		.Err(e) => t.Fail("Publish failed: " + e.ToString())
+	}
+	match client.RecvPush(2000) {
+		.Ok(msg) => {
+			let arr = msg.AsArray() ?? []
+			t.Equal(arr.Len(), 3, "message push len")
+			t.Equal(arr[0].AsString() ?? "", "message", "message push kind")
+			t.Equal(arr[1].AsString() ?? "", "news", "message push channel")
+			t.Equal(arr[2].AsString() ?? "", "breaking-smart-socket", "message push payload")
+		}
+		.Err(e) => t.Fail("RecvPush message failed: " + e.ToString())
+	}
+
+	// 4. RESP2 Pub/Sub array push routed separately without disturbing command reply
+	match client.Exec(Command.New("PUSH_V2").Arg("alerts").Arg("cpu-ok")) {
+		.Ok(rep) => t.Equal(rep.AsString() ?? "", "OK", "command reply isolated from RESP2 push")
+		.Err(e) => t.Fail("PUSH_V2 failed: " + e.ToString())
+	}
+	match client.RecvPush(2000) {
+		.Ok(msg) => {
+			let arr = msg.AsArray() ?? []
+			t.Equal(arr.Len(), 3, "resp2 push len")
+			t.Equal(arr[1].AsString() ?? "", "alerts", "resp2 push channel")
+			t.Equal(arr[2].AsString() ?? "", "cpu-ok", "resp2 push payload")
+		}
+		.Err(e) => t.Fail("RecvPush resp2 failed: " + e.ToString())
+	}
+	t.Assert((*pushCallbackCount).Load() >= 3, "push handler invoked for all 3 push frames")
+}
+
+@Test
+fun TestRespSmartSocketTlsCustomTransportE2E(t: ^testing.Test) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	let stateMu = NewSmartMockRedisState()
+	var server = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }.WithTransportAdapter { tcp =>
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(stream) => .Ok(TlsCustomTransport(tcp, stream))
+			.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e))
+		}
+	}
+
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("TLS RespSocketServer.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port as I64
+	opts.protocol = 3
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+
+	var client = match RespSocketClient.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS RespSocketClient.ConnectWithOptions failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	t.Equal(client.Protocol(), 3, "negotiated RESP3 over TLS CustomTransport")
+
+	let cmds: List[Command] = [
+		Command.New("SET").Arg("tls:k1").Arg("v1"),
+		Command.New("INCR").Arg("tls:cnt"),
+		Command.New("INCR").Arg("tls:cnt"),
+		Command.New("GET").Arg("tls:k1"),
+	]
+	match client.Pipeline(cmds) {
+		.Ok(replies) => {
+			t.Equal(replies.Len(), 4, "TLS pipeline len")
+			t.Equal(replies[0].AsString() ?? "", "OK", "TLS SET OK")
+			t.Equal(replies[1].AsInt() ?? 0, 1, "TLS INCR 1")
+			t.Equal(replies[2].AsInt() ?? 0, 2, "TLS INCR 2")
+			t.Equal(replies[3].AsString() ?? "", "v1", "TLS GET v1")
+		}
+		.Err(e) => t.Fail("TLS Pipeline failed: " + e.ToString())
+	}
+}
+
+@Bench
+fun BenchRespClientProtocolDecode(b: ^testing.Bench) {
+	let dec = RespClientProtocolDefault().decode
+	let wire = Encode(box Value.BulkString("0123456789abcdef".Repeat(64)))
+	let raw = wire.Bytes()
+	let rb = box smart_socket.ReadBuffer.New(2048, 8192)
+	b.SetBytes(raw.Len())
+	b.Iter { =>
+		(*rb).Clear()
+		_ = (*rb).Append(raw)
+		match dec(var *rb) {
+			.Ok(opt) => match opt {
+				.Some(v) => b.Keep((v.AsString() ?? "").Len())
+				.None => b.Keep(0)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}

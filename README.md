@@ -12,8 +12,9 @@ Pure-Lin RESP2/RESP3 Redis client library built on `std.net` and pure-Lin TLS 1.
 - **Connection & Pool Management**
   - Unified `Transport` (`Plain(net.TcpStream) | Tls(tls.TlsStream)`) over `std.net` v2 with IPv4/IPv6 resolution (including `::1`), zero-copy `io.WriteAll` writes, a persistent head-offset read buffer, read/write timeouts, connection health tracking (`IsHealthy`), `AUTH` (legacy & ACL), `HELLO 2/3` negotiation, and `SELECT`.
   - Concurrency-safe bounded `Pool` (`Pool.Open`, `Do`, `Exec`, `Pipeline`, `WithClient`, `Stats`, `Close`) with automatic unhealthy connection eviction.
-- **TLS 1.3 Transport**
+- **TLS 1.3 Transport & `smart-socket` Adapter (`HAS_NET`)**
   - Set `Options.tlsEnabled = true` to negotiate a real TLS 1.3 connection. Server certificates and hostnames are verified by default (system roots or a custom `rootCaPem`); a bad certificate or hostname mismatch is rejected and never downgraded to plaintext. IPv6 and `serverName` override are supported.
+  - `smart-socket ^0.2.3` framing & transport adapter (`src/smart_socket_transport.lin`): `RespClientProtocol` (zero-copy RESP2/RESP3 decoding directly on `ReadBuffer`), `EncodeCommandShared` / `EncodePipelineShared` (`SharedBytes` pipelined batching), async Pub/Sub push routing (`RespSocketClient.RecvPush` / `WithPushHandler`), and verified TLS 1.3 `CustomTransport` hook (`TlsCustomTransport`, `RedisTlsTransportAdapter`).
 - **Command Builder & Wrappers**
   - Generic `Do`, `Exec`, `Command` builder, and `Pipeline`.
   - Typed helpers: `Ping`, `Get`, `GetDel`, `MGet`, `Set`, `SetEx`, `SetPx`, `SetWithOptions` (`EX`/`PX`/`NX`/`XX`/`KEEPTTL`), `Del`, `Expire`, `PExpire`, `Ttl`, `PTtl`, `Exists`, `Incr`/`IncrBy`, `Decr`/`DecrBy`, `HSet`/`HSetMany`, `HGet`, `HDel`, `HGetAll` (RESP2 array & RESP3 map), `LPush`/`RPush`, `LPop`/`RPop`, `LRange`, `Eval`/`EvalSha`/`ScriptLoad`, `Publish`.
@@ -34,7 +35,7 @@ Add `lin-community/redis` to your `lin.toml`:
 "lin-community/redis" = "0.2.4"
 ```
 
-Requires Lin `>=0.22.0`. Dependency: `lin-community/tls >=0.5.0`.
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/tls >=0.5.0`, `lin-community/smart-socket ^0.2.3`.
 
 Then fetch and build:
 

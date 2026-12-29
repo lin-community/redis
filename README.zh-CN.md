@@ -12,8 +12,9 @@
 - **连接池与会话管理**
   - 基于 `std.net` v2 的统一 `Transport`（`Plain(net.TcpStream) | Tls(tls.TlsStream)`），支持 IPv4/IPv6（含 `::1`）、零拷贝 `io.WriteAll` 写入、持久化头偏移读缓冲、读写超时、健康状态追踪（`IsHealthy`）、`AUTH`（传统与 ACL）、`HELLO 2/3` 协商与 `SELECT`。
   - 并发安全的有界连接池 `Pool`（`Pool.Open`、`Do`、`Exec`、`Pipeline`、`WithClient`、`Stats`、`Close`），自动淘汰不健康连接。
-- **TLS 1.3 传输**
+- **TLS 1.3 传输与 `smart-socket` 适配器（`HAS_NET`）**
   - 设置 `Options.tlsEnabled = true` 即可协商真实 TLS 1.3 连接。默认校验证书链与主机名（使用系统根证书或自定义 `rootCaPem`）；证书错误或主机名不匹配直接拒收并关闭连接，绝不降级回明文。支持 IPv6 与 `serverName` 覆盖。
+  - `smart-socket ^0.2.3` 帧协议与传输适配器（`src/smart_socket_transport.lin`）：提供 `RespClientProtocol`（基于 `ReadBuffer` 的零拷贝 RESP2/RESP3 解码）、`EncodeCommandShared` / `EncodePipelineShared`（`SharedBytes` 管道合批）、异步 Pub/Sub Push 路由（`RespSocketClient.RecvPush` / `WithPushHandler`）以及 TLS 1.3 `CustomTransport` 钩子（`TlsCustomTransport`、`RedisTlsTransportAdapter`）。
 - **命令构建器与常用封装**
   - 通用 `Do`、`Exec`、`Command` 构建器与 `Pipeline`。
   - 类型化辅助接口：`Ping`、`Get`、`GetDel`、`MGet`、`Set`、`SetEx`、`SetPx`、`SetWithOptions`（`EX`/`PX`/`NX`/`XX`/`KEEPTTL`）、`Del`、`Expire`、`PExpire`、`Ttl`、`PTtl`、`Exists`、`Incr`/`IncrBy`、`Decr`/`DecrBy`、`HSet`/`HSetMany`、`HGet`、`HDel`、`HGetAll`（兼容 RESP2 数组与 RESP3 Map）、`LPush`/`RPush`、`LPop`/`RPop`、`LRange`、`Eval`/`EvalSha`/`ScriptLoad`、`Publish`。
@@ -34,7 +35,7 @@
 "lin-community/redis" = "0.2.4"
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`。
+要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`、`lin-community/smart-socket ^0.2.3`。
 
 然后拉取并构建：
 
