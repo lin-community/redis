@@ -322,6 +322,19 @@ def Client {
 		}
 	}
 
+	fun SendVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
+		match self.transport.WriteVectored(bufs) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.healthy = false
+				.Err(RedisError.Io(e.ToString()))
+			}
+		}
+	}
+
 	/// Reads the next RESP value from the buffered TCP stream.
 	///
 	/// Automatically skips leading RESP3 `.Attribute` metadata frames and unsolicited
@@ -512,9 +525,25 @@ def Client {
 		ExpectOptionalString(val, "GET")
 	}
 
-	/// Executes `SET <key> <value>`.
+	/// Executes `SET <key> <value>` using zero-copy vectored I/O on large payloads.
 
 	pub fun Set(var self, key: String, value: String) -> Unit ! RedisError {
+		if value.Len() >= 256 {
+			let headSb = StringBuilder.WithCapacity(32 + key.Len())
+			headSb.Append("*3\r\n$3\r\nSET\r\n$")
+			headSb.AppendI64(key.Len())
+			headSb.Append("\r\n")
+			headSb.Append(key)
+			headSb.Append("\r\n$")
+			headSb.AppendI64(value.Len())
+			headSb.Append("\r\n")
+			let headStr = headSb.Build()
+			let crlf: Array[U8, 2] = [b'\r', b'\n']
+			let bufs: Array[Slice[U8], 3] = [headStr.Bytes(), value.Bytes(), crlf.AsSlice()]
+			try self.SendVectored(bufs[0..3])
+			let val = try self.ReadValue()
+			return ExpectOk(val)
+		}
 		let val = try self.Do(["SET", key, value])
 		ExpectOk(val)
 	}

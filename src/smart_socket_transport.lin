@@ -441,6 +441,33 @@ pub fun RespClientProtocolDefault() -> smart_socket.Protocol[^Value] {
 	RespClientProtocol(DEFAULT_MAX_DEPTH)
 }
 
+/// Sends a Redis `SET <key> <value>` command as a zero-copy 3-segment vectored write
+/// (`[*3\r\n$3\r\nSET\r\n$<klen>\r\n<key>\r\n$<vlen>\r\n, <value>, \r\n]`) without copying `value`.
+pub fun WriteSetVectored(session: smart_socket.Session, key: String, var value: List[U8]) -> Unit ! RedisError {
+	let headSb = StringBuilder.WithCapacity(32 + key.Len())
+	headSb.Append("*3\r\n$3\r\nSET\r\n$")
+	headSb.AppendI64(key.Len())
+	headSb.Append("\r\n")
+	headSb.Append(key)
+	headSb.Append("\r\n$")
+	headSb.AppendI64(value.Len())
+	headSb.Append("\r\n")
+	let headStr = headSb.Build()
+	let head = List[U8].WithCapacity(headStr.Len())
+	head.AppendSlice(headStr.Bytes())
+	let tail: List[U8] = [b'\r', b'\n']
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(head))
+	if value.Len() > 0 {
+		segs.Push(.Owned(value))
+	}
+	segs.Push(.Owned(tail))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketErrorToRedis(e))
+	}
+}
+
 /// Encodes a single `Command` into an immutable `smart_socket.SharedBytes` for zero-copy `WriteShared`.
 pub fun EncodeCommandShared(cmd: Command) -> smart_socket.SharedBytes {
 	let wire = cmd.Encode()
@@ -899,6 +926,21 @@ def RespSocketClient {
 		let shared = EncodeCommandShared(cmd)
 		try self.WriteShared(shared)
 		self.RecvReply()
+	}
+
+	/// Executes `SET <key> <value>` using zero-copy vectored I/O (`WriteVectoredSegments`)
+	/// so large values are never concatenated with the RESP header or trailing CRLF.
+	pub fun SetVectored(self, key: String, var value: List[U8]) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(RedisError.Closed("connection is closed"))
+		}
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(RedisError.Closed("client is not connected"))
+		}
+		try WriteSetVectored(sess, key, var value)
+		let rep = try self.RecvReply()
+		ExpectOk(rep)
 	}
 
 	/// Executes a batch of commands in a single coalesced `SharedBytes` pipelined write and

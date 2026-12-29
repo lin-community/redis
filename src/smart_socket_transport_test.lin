@@ -449,3 +449,60 @@ fun BenchRespClientProtocolDecode(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Test
+fun TestRedisWriteSetVectored64KiB(t: ^testing.Test) {
+	let valLen: I64 = 65_536
+	var valBytes = List[U8].WithCapacity(valLen)
+	var i: I64 = 0
+	for i < valLen {
+		valBytes.Push(b'a' + (i % 26) as U8)
+		i += 1
+	}
+	let expectedVal = String.FromBytes(valBytes.AsSlice())
+	let key = "vec:large:key"
+
+	let gotValCh = Channel[String].New(1)
+	let gotKeyCh = Channel[String].New(1)
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, msg =>
+		match *msg {
+			.Array(items) => {
+				if items.Len() == 3 {
+					_ = gotKeyCh.TrySend(items[1].AsString() ?? "")
+					_ = gotValCh.TrySend(items[2].AsString() ?? "")
+				}
+			}
+			_ => {}
+		}
+		WriteRespValue(sess, box Value.SimpleString("OK"), 3)
+	}
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = RespSocketClient.New(DEFAULT_MAX_DEPTH)
+	t.AssertOk(cli.Connect("127.0.0.1", port))
+	defer {
+		cli.Close()
+	}
+	t.AssertOk(cli.SetVectored(key, var valBytes))
+
+	let rxKey = match gotKeyCh.RecvTimeoutMs(5000) {
+		.Ok(k) => k
+		_ => {
+			t.Fail("timed out waiting for key")
+			return
+		}
+	}
+	let rxVal = match gotValCh.RecvTimeoutMs(5000) {
+		.Ok(v) => v
+		_ => {
+			t.Fail("timed out waiting for value")
+			return
+		}
+	}
+	t.Equal(rxKey, key, "vectored SET key mismatch")
+	t.Equal(rxVal.Len(), expectedVal.Len(), "vectored SET value length mismatch")
+	t.Assert(rxVal == expectedVal, "vectored SET 64KiB value byte mismatch")
+}
