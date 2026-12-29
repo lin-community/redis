@@ -1,0 +1,222 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.strings
+import std.testing
+
+@Test
+fun TestRedisSmartSocketAllocationBombsAndDepthDefense(t: ^testing.Test) {
+	// Allocation bombs MUST fail closed with LimitExceeded BEFORE allocating in TryDecodeRespSlice & RespClientProtocol!
+	let bombs = [
+		"$1073741824\r\n", "!1073741824\r\n", "=1073741824\r\n", "*100000000\r\n", "~100000000\r\n",
+		">100000000\r\n", "%100000000\r\n", "|100000000\r\n", "$9223372036854775807\r\n",
+		"*9223372036854775807\r\n",
+	]
+	let proto = RespClientProtocolDefault()
+	let dec = proto.decode
+	for bomb in bombs {
+		match TryDecodeRespSlice(bomb.Bytes(), DEFAULT_MAX_DEPTH) {
+			.Ok(_) => t.Fail("TryDecodeRespSlice must reject bomb: " + bomb)
+			.Err(e) => t.Assert(e.kind == .Protocol, "bomb error kind: " + bomb)
+		}
+		var rb = smart_socket.ReadBuffer.New(64, 4096)
+		_ = rb.Append(bomb.Bytes())
+		match dec(var rb) {
+			.Ok(_) => t.Fail("RespClientProtocol must reject bomb: " + bomb)
+			.Err(e) => t.Equal(e.kind, smart_socket.SocketErrorKind.LimitExceeded, "bomb maps to LimitExceeded")
+		}
+	}
+
+	// Truncated near-limit aggregate MUST return .Ok(.None) cleanly without allocating 4096 slots!
+	let truncAgg = "*1048576\r\n"
+	match TryDecodeRespSlice(truncAgg.Bytes(), DEFAULT_MAX_DEPTH) {
+		.Ok(.None) => {}
+		_ => t.Fail("truncated *1048576 should return Ok(None) cleanly")
+	}
+	let truncMap = "%1048576\r\n"
+	match TryDecodeRespSlice(truncMap.Bytes(), DEFAULT_MAX_DEPTH) {
+		.Ok(.None) => {}
+		_ => t.Fail("truncated %1048576 should return Ok(None) cleanly")
+	}
+
+	// Deeply nested arrays (200 levels > DEFAULT_MAX_DEPTH 128) MUST fail closed!
+	let deep = "*1\r\n".Repeat(200) + ":1\r\n"
+	match TryDecodeRespSlice(deep.Bytes(), DEFAULT_MAX_DEPTH) {
+		.Ok(_) => t.Fail("expected 200-deep nested array to fail")
+		.Err(e) => t.Assert(e.message.Contains("depth"), "expected depth error: " + e.ToString())
+	}
+	var rbDeep = smart_socket.ReadBuffer.New(1024, 4096)
+	_ = rbDeep.Append(deep.Bytes())
+	match dec(var rbDeep) {
+		.Ok(_) => t.Fail("expected RespClientProtocol to reject 200-deep nested array")
+		.Err(e) => t.Equal(e.kind, smart_socket.SocketErrorKind.LimitExceeded)
+	}
+}
+
+@Test
+fun TestRedisLoopbackVectoredPairPipelining64KiBAndServerErrorMapping(t: ^testing.Test) {
+	let stateMu = NewSmartMockRedisState()
+	let oomTrigger = "oom:key"
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req =>
+		match req.AsArray() {
+			.Some(items) => {
+				if items.Len() >= 2 {
+					let cmd = (items[0].AsString() ?? "").ToAsciiUpper()
+					let key = items[1].AsString() ?? ""
+					if cmd == "SET" && key == oomTrigger {
+						WriteRespValue(
+							sess,
+							box Value.SimpleError("OOM command not allowed when used memory > 'maxmemory'"),
+							3,
+						)
+						return
+					}
+				}
+			}
+			.None => {}
+		}
+		HandleSmartMockRedis(stateMu, sess, req)
+	}
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	// 1. Direct smart_socket.Session.WriteVectoredPair >= 64 KiB (96 KiB) pipelined 2-command round-trip!
+	let bigValLen: I64 = 98_304
+	let smuggleVal = "prefix\r\nFLUSHALL\r\n*1\r\n$8\r\nFLUSHALL\r\n" + "0123456789abcdef".Repeat(bigValLen / 16)
+	let smuggleKey = "k\r\nDEL other\r\n"
+
+	let rxCh = Channel[^Value].New(8)
+	let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: 524_288 }
+	var rawCli = smart_socket.QuickClient[^Value].New(
+		RespClientProtocolDefault(),
+		smart_socket.MessageProcessor[^Value].FromHandler { _s, v =>
+			_ = rxCh.TrySend(v)
+		},
+	).WithOptions(opts)
+	let sess = t.AssertOk(rawCli.Connect("127.0.0.1:" + port.ToString()))
+	defer {
+		rawCli.Close()
+	}
+
+	let cmd1Wire = Command.New("SET").Arg(smuggleKey).Arg(smuggleVal).Encode()
+	let cmd2Wire = Command.New("GET").Arg(smuggleKey).Encode()
+	var part1 = List[U8].WithCapacity(cmd1Wire.Len())
+	part1.AppendSlice(cmd1Wire.Bytes())
+	var part2 = List[U8].WithCapacity(cmd2Wire.Len())
+	part2.AppendSlice(cmd2Wire.Bytes())
+	t.AssertOk(sess.WriteVectoredPair(var part1, var part2))
+	t.AssertOk(sess.Flush(5000))
+
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(v) => t.Equal(v.AsString() ?? "", "OK", "pipelined WriteVectoredPair 96KiB SET OK")
+		_ => t.Fail("timed out waiting for pipelined SET reply")
+	}
+	match rxCh.RecvTimeoutMs(5000) {
+		.Ok(v) => {
+			let got = v.AsString() ?? ""
+			t.Equal(got.Len(), smuggleVal.Len(), "96 KiB CRLF-smuggle value length preserved")
+			t.Assert(got == smuggleVal, "96 KiB CRLF-smuggle value exact content preserved")
+		}
+		_ => t.Fail("timed out waiting for pipelined GET reply")
+	}
+
+	// 2. Client.Set large vectored path (>= 64 KiB) with CRLF payload AND server error (-OOM -> RedisErrorKind.Server!).
+	var cli = t.AssertOk(Client.Connect("127.0.0.1", port))
+	defer {
+		cli.Close()
+	}
+	t.AssertOk(cli.Set(smuggleKey, smuggleVal))
+	let fetched = t.AssertOk(cli.Get(smuggleKey))
+	t.Assert(fetched == .Some(smuggleVal), "Client.Set 96KiB vectored round-trip match")
+
+	let bigOomPayload = "z".Repeat(65_536)
+	match cli.Set(oomTrigger, bigOomPayload) {
+		.Ok(_) => t.Fail("expected OOM server error on large vectored Client.Set")
+		.Err(e) => {
+			t.Assert(e.kind == .Server, "large vectored Client.Set must return .Server error, not .TypeMismatch")
+			t.Assert(e.message.Contains("OOM"), "expected OOM message")
+		}
+	}
+
+	// 3. RespSocketClient.SetVectored server error mapping (-OOM -> RedisErrorKind.Server!).
+	var scli = RespSocketClient.New(DEFAULT_MAX_DEPTH)
+	t.AssertOk(scli.Connect("127.0.0.1", port))
+	defer {
+		scli.Close()
+	}
+	var oomBytes = List[U8].WithCapacity(1024)
+	for _ in 0..1024 {
+		oomBytes.Push(b'x')
+	}
+	match scli.SetVectored(oomTrigger, var oomBytes) {
+		.Ok(_) => t.Fail("expected OOM server error on RespSocketClient.SetVectored")
+		.Err(e) => t.Assert(e.kind == .Server, "RespSocketClient.SetVectored must return .Server error")
+	}
+}
+
+@Test
+fun TestRedisConcurrent8CoroutinePoolRaceStress(t: ^testing.Test) {
+	let stateMu = NewSmartMockRedisState()
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req => HandleSmartMockRedis(stateMu, sess, req) }
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	var copts = Options.Default()
+	copts.host = "127.0.0.1"
+	copts.port = port
+	copts.readTimeoutMs = 5000
+	copts.writeTimeoutMs = 5000
+	var popts = PoolOptions.Default()
+	popts.client = copts
+	popts.maxOpen = 4
+	popts.waitTimeoutMs = 5000
+	let pool = t.AssertOk(Pool.Open(popts))
+	defer {
+		pool.Close()
+	}
+
+	let workers: List[Task[I64]] = []
+	for w in 0..8 {
+		let wid = w
+		let p = pool
+		workers.Push(spawn {
+			var ok: I64 = 0
+			for iter in 0..12 {
+				let k = "race:w" + wid.ToString() + ":" + iter.ToString()
+				let v = if iter % 4 == 0 {
+					("v" + wid.ToString() + "_" + iter.ToString() + "\r\n").Repeat(64)
+				} else {
+					"val_" + wid.ToString() + "_" + iter.ToString()
+				}
+				let cmds: List[Command] = [
+					Command.New("SET").Arg(k).Arg(v),
+					Command.New("GET").Arg(k),
+					Command.New("INCR").Arg("race:global_counter"),
+				]
+				match p.Pipeline(cmds) {
+					.Ok(reps) => {
+						if reps.Len() == 3 && reps[0].AsString() ?? "" == "OK" &&
+								reps[1].AsString() ?? "" == v && reps[2].AsInt() ?? 0 > 0 {
+							ok += 1
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+			ok
+		})
+	}
+
+	var totalOk: I64 = 0
+	for tk in workers {
+		totalOk += tk.Join()
+	}
+	t.Equal(totalOk, 96, "all 8x12 concurrent Redis pool pipeline batches must succeed")
+
+	let finalVal = t.AssertOk(pool.Do(["GET", "race:global_counter"]))
+	t.Equal(finalVal.AsInt() ?? 0, 96, "global INCR counter must equal exactly 96 under 8-coroutine race")
+}

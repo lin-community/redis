@@ -542,6 +542,9 @@ def Client {
 			let bufs: Array[Slice[U8], 3] = [headStr.Bytes(), value.Bytes(), crlf.AsSlice()]
 			try self.SendVectored(bufs[0..3])
 			let val = try self.ReadValue()
+			if let .Some(err) = val.IntoError() {
+				return .Err(err)
+			}
 			return ExpectOk(val)
 		}
 		let val = try self.Do(["SET", key, value])

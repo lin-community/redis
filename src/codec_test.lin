@@ -714,3 +714,93 @@ fun TestRespSimdCrlfAndBoundaryAdversarial(t: ^testing.Test) {
 		}
 	}
 }
+
+@Test
+fun TestRespAllocationBombsCrlfSmugglingAndResp3Torture(t: ^testing.Test) {
+	// 1. Allocation bombs MUST fail closed BEFORE allocating!
+	let bombs = [
+		"$1073741824\r\n", "!1073741824\r\n", "=1073741824\r\n", "*100000000\r\n", "~100000000\r\n",
+		">100000000\r\n", "%100000000\r\n", "|100000000\r\n", "$9223372036854775807\r\n",
+		"*9223372036854775807\r\n", "$99999999999999999999999\r\n", "*99999999999999999999999\r\n",
+	]
+	for bomb in bombs {
+		match Decode(bomb) {
+			.Ok(_) => t.Fail("allocation bomb must fail closed: " + bomb)
+			.Err(e) => t.Assert(e.kind == .Protocol, "bomb must fail as Protocol error: " + bomb)
+		}
+	}
+
+	// Truncated near-limit aggregates must return .Ok(.None) cleanly without allocating large backing arrays.
+	for trunc in ["*1048576\r\n", "~1048576\r\n", ">1048576\r\n", "%1048576\r\n", "|1048576\r\n"] {
+		var dec = Decoder.New()
+		dec.FeedString(trunc)
+		match dec.DecodeNext() {
+			.Ok(.None) => t.Equal(dec.Buffered(), trunc.Len(), "truncated aggregate preserves cursor")
+			_ => t.Fail("expected Incomplete/None for truncated aggregate: " + trunc)
+		}
+	}
+
+	// Deeply nested arrays (******... 200 levels) MUST fail closed with depth error.
+	let deep = "*1\r\n".Repeat(200) + ":1\r\n"
+	match Decode(deep) {
+		.Ok(_) => t.Fail("expected 200-deep nested array to fail closed")
+		.Err(e) => {
+			t.Assert(e.kind == .Protocol)
+			t.Assert(e.message.Contains("depth"), "expected depth error: " + e.ToString())
+		}
+	}
+
+	// 2. CRLF command-smuggling guard:
+	//    Commands are ALWAYS encoded as binary-safe RESP multibulk arrays (never inline),
+	//    so keys/values containing \r\nFLUSHALL\r\n or \0 MUST decode as EXACTLY ONE command!
+	let evilKey = "user:1\r\nFLUSHALL\r\nSET pwned 1\r\n"
+	let evilVal = "hello\r\n*1\r\n$8\r\nFLUSHALL\r\n\0tail"
+	let wire1 = EncodeCommand(["SET", evilKey, evilVal])
+	let wire2 = Command.New("SET").Arg(evilKey).Arg(evilVal).Encode()
+	t.Equal(wire1, wire2)
+	let decodedCmds = t.AssertOk(DecodeAll(wire1))
+	t.Equal(decodedCmds.Len(), 1, "CRLF in key/value must NEVER smuggle extra commands")
+	let arr = decodedCmds[0].AsArray() ?? []
+	t.Equal(arr.Len(), 3)
+	t.Equal(arr[0].AsString() ?? "", "SET")
+	t.Equal(arr[1].AsString() ?? "", evilKey)
+	t.Equal(arr[2].AsString() ?? "", evilVal)
+
+	// SimpleString / SimpleError / VerbatimString encoding with CRLF or ':' MUST fail closed!
+	t.Assert(TryEncode(box Value.SimpleString("OK\r\n+SMUGGLED")).IsErr())
+	t.Assert(TryEncode(box Value.SimpleError("ERR\r\n+SMUGGLED")).IsErr())
+	t.Assert(TryEncode(box Value.VerbatimString{ encoding: "t\r\n"; data: "x" }).IsErr())
+	t.Assert(TryEncode(box Value.VerbatimString{ encoding: "a:b"; data: "x" }).IsErr())
+	t.Equal(Encode(box Value.SimpleString("OK\r\n+PWN")), "", "Encode must return empty on CRLF SimpleString")
+
+	// 3. Negative & malformed lengths MUST fail closed.
+	let malformed = [
+		"$-2\r\n", "*-2\r\n", "!-1\r\n", "=-1\r\n", "=3\r\nabc\r\n", "=4\r\ntxtX\r\n", "~-1\r\n",
+		">-1\r\n", "%-1\r\n", "|-1\r\n", "*abc\r\n", "$abc\r\n", "$+5\r\nhello\r\n",
+		"$05\r\nhello\r\n", "$-0\r\n", "$3\r\nabcXX", "_junk\r\n", "#x\r\n", ",not-a-double\r\n",
+		"(123abc\r\n", "?unknown\r\n",
+	]
+	for bad in malformed {
+		match Decode(bad) {
+			.Ok(_) => t.Fail("malformed RESP frame must fail: " + bad)
+			.Err(e) => t.Assert(e.kind == .Protocol, "malformed frame must be Protocol error: " + bad)
+		}
+	}
+
+	// 4. RESP3 types complete verification: _, #t, #f, ,inf, ,-inf, ,nan, %, ~, >
+	t.Assert(t.AssertOk(Decode("_\r\n")).IsNull(), "RESP3 _ -> Null")
+	t.Assert(t.AssertOk(Decode("#t\r\n")).AsBool() == .Some(true), "RESP3 #t -> true")
+	t.Assert(t.AssertOk(Decode("#f\r\n")).AsBool() == .Some(false), "RESP3 #f -> false")
+	let posInf = t.AssertOk(Decode(",inf\r\n")).AsFloat() ?? 0.0
+	t.Assert(posInf > 1e308, "RESP3 ,inf")
+	let negInf = t.AssertOk(Decode(",-inf\r\n")).AsFloat() ?? 0.0
+	t.Assert(negInf < -1e308, "RESP3 ,-inf")
+	let nanVal = t.AssertOk(Decode(",nan\r\n")).AsFloat() ?? 0.0
+	t.Assert(nanVal != nanVal, "RESP3 ,nan")
+	let mapVal = t.AssertOk(Decode("%1\r\n+k\r\n:7\r\n"))
+	t.Equal((mapVal.AsMap() ?? []).Len(), 1, "RESP3 % map")
+	let setVal = t.AssertOk(Decode("~2\r\n+a\r\n+b\r\n"))
+	t.Equal((setVal.AsArray() ?? []).Len(), 2, "RESP3 ~ set")
+	let pushVal = t.AssertOk(Decode(">2\r\n+pubsub\r\n+hi\r\n"))
+	t.Equal((pushVal.AsArray() ?? []).Len(), 2, "RESP3 > push")
+}

@@ -204,7 +204,11 @@ def RespSliceCursor {
 		if count < 0 || count > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("aggregate length out of range: " + count.ToString()))
 		}
-		let cap = if count < 4096 { count } else { 4096 }
+		let maxByBytes = (self.data.Len() - self.pos) / 3
+		var cap = if count < 4096 { count } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
 		let items = List[^Value].WithCapacity(cap)
 		var i: I64 = 0
 		for i < count {
@@ -232,7 +236,11 @@ def RespSliceCursor {
 		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("map length out of range: " + pairs.ToString()))
 		}
-		let cap = if pairs < 4096 { pairs } else { 4096 }
+		let maxByBytes = (self.data.Len() - self.pos) / 6
+		var cap = if pairs < 4096 { pairs } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
 		let entries = List[MapEntry].WithCapacity(cap)
 		var i: I64 = 0
 		for i < pairs {
@@ -940,6 +948,9 @@ def RespSocketClient {
 		}
 		try WriteSetVectored(sess, key, var value)
 		let rep = try self.RecvReply()
+		if let .Some(err) = rep.IntoError() {
+			return .Err(err)
+		}
 		ExpectOk(rep)
 	}
 

@@ -414,6 +414,9 @@ fun EncodeToProtocol(val: ^Value, protocol: I64, sb: StringBuilder) -> Unit ! Re
 			if enc.Len() != 3 {
 				return .Err(RedisError.InvalidArgument("VerbatimString encoding must be exactly 3 bytes"))
 			}
+			if HasCrOrLf(enc) || enc.Contains(":") {
+				return .Err(RedisError.InvalidArgument("VerbatimString encoding must not contain CR, LF, or ':'"))
+			}
 			let totalLen = enc.Len() + 1 + d.Len()
 			sb.AppendByte(b'=')
 			sb.AppendI64(totalLen)
@@ -1110,7 +1113,11 @@ def Decoder {
 		if count < 0 || count > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("aggregate length out of range: " + count.ToString()))
 		}
-		let cap = if count < 4096 { count } else { 4096 }
+		let maxByBytes = (self.buf.Len() - self.pos) / 3
+		var cap = if count < 4096 { count } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
 		let items: List[^Value] = List[^Value].WithCapacity(cap)
 		var i = 0
 		for i < count {
@@ -1138,7 +1145,11 @@ def Decoder {
 		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
 			return .Err(RedisError.Protocol("map length out of range: " + pairs.ToString()))
 		}
-		let cap = if pairs < 4096 { pairs } else { 4096 }
+		let maxByBytes = (self.buf.Len() - self.pos) / 6
+		var cap = if pairs < 4096 { pairs } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
 		let entries: List[MapEntry] = List[MapEntry].WithCapacity(cap)
 		var i = 0
 		for i < pairs {
