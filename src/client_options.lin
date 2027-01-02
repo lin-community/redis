@@ -1,0 +1,178 @@
+//! Connection options, `SET` modifiers, TCP/TLS dialing, and bulk-arg framing helpers.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+import tls
+
+/// Connection configuration options for `Client.ConnectWithOptions`.
+/// Defaults: `127.0.0.1:6379`, empty auth, DB `0`, RESP `2`, no timeouts.
+pub struct Options {
+	pub host: String
+	pub port: I64
+	pub username: String
+	pub password: String
+	pub db: I64
+	pub protocol: I64
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	pub tlsEnabled: Bool = false
+	pub rootCaPem: String = ""
+	pub serverName: String = ""
+}
+
+def Options {
+	/// Returns default connection options (`127.0.0.1:6379`, RESP2, DB 0, no timeouts).
+	pub fun Default() -> Options {
+		Options{
+			host: "127.0.0.1"
+			port: 6379
+			username: ""
+			password: ""
+			db: 0
+			protocol: 2
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+		}
+	}
+}
+
+/// Optional modifiers for `Client.SetWithOptions` (`EX`, `PX`, `NX`, `XX`, `KEEPTTL`).
+pub struct SetOptions {
+	pub ex: ?I64
+	pub px: ?I64
+	pub nx: Bool
+	pub xx: Bool
+	pub keepTtl: Bool
+}
+
+def SetOptions {
+	/// Returns empty `SET` options.
+	pub fun Default() -> SetOptions {
+		SetOptions{
+			ex: .None
+			px: .None
+			nx: false
+			xx: false
+			keepTtl: false
+		}
+	}
+
+	/// Returns `SetOptions` with an `EX <seconds>` TTL.
+	pub fun WithEx(seconds: I64) -> SetOptions {
+		SetOptions{
+			ex: .Some(seconds)
+			px: .None
+			nx: false
+			xx: false
+			keepTtl: false
+		}
+	}
+
+	/// Returns `SetOptions` with a `PX <millis>` TTL.
+	pub fun WithPx(millis: I64) -> SetOptions {
+		SetOptions{
+			ex: .None
+			px: .Some(millis)
+			nx: false
+			xx: false
+			keepTtl: false
+		}
+	}
+}
+
+const CLIENT_WRITE_BUF_INIT: I64 = 1024
+const CLIENT_WRITE_BUF_MAX_RETAIN: I64 = 65536
+const PIPELINE_VECTORED_ARG_THRESHOLD: I64 = 512
+
+fun ConfigureTcpTimeouts(var tcp: net.TcpStream, opts: Options) {
+	if opts.readTimeoutMs > 0 {
+		tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+	}
+	if opts.writeTimeoutMs > 0 {
+		tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+	}
+}
+
+fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! RedisError {
+	let addrs = match net.Resolve(opts.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(CodecIoErr("resolve host failed: " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(CodecIoErr("resolve host failed: no addresses returned"))
+	}
+	let connectTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	let connectOpts = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(connectTimeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, opts.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				var tcp = s
+				ConfigureTcpTimeouts(var tcp, opts)
+				return .Ok(tcp)
+			}
+			.Err(e) => lastErr = e.ToString()
+		}
+	}
+	.Err(CodecIoErr("connect failed: " + lastErr))
+}
+
+fun DialTransport(opts: Options) -> Transport ! RedisError {
+	var tcp = try ConnectPlainTcp(opts)
+	if !opts.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
+	// TLS is explicitly requested: any handshake/verification failure must reject
+	// the connection instead of silently downgrading to plaintext.
+	var tlsConfig = tls.TlsClientConfig.Default()
+	tlsConfig.readTimeoutMs = opts.readTimeoutMs
+	tlsConfig.writeTimeoutMs = opts.writeTimeoutMs
+	if opts.rootCaPem.Len() > 0 {
+		match tlsConfig.AddRootCaPem(opts.rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => {
+				tcp.Close()
+				return .Err(CodecInvalidArgErr("invalid root CA PEM: " + e))
+			}
+		}
+	}
+	let verifyName = if opts.serverName.Len() > 0 {
+		opts.serverName
+	} else {
+		opts.host
+	}
+	match tls.TlsClient.Handshake(tcp, verifyName, tlsConfig) {
+		.Ok(stream) => .Ok(Transport.Tls(stream))
+		.Err(e) => {
+			tcp.Close()
+			.Err(CodecIoErr("tls handshake failed: " + e))
+		}
+	}
+}
+
+fun AppendBulkArgBytes(out: List[U8], arg: String) {
+	let ab = arg.Bytes()
+	out.Push(b'$')
+	AppendNonNegI64Bytes(out, ab.Len())
+	out.Push(b'\r')
+	out.Push(b'\n')
+	if ab.Len() > 0 {
+		out.AppendSlice(ab)
+	}
+	out.Push(b'\r')
+	out.Push(b'\n')
+}

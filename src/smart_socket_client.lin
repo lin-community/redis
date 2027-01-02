@@ -1,0 +1,362 @@
+//! High-performance `smart-socket` Redis client with zero-copy RESP2/RESP3 framing,
+//! `SharedBytes` pipelining, async Pub/Sub routing, and pluggable TLS transport.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.sync
+
+/// High-performance `smart-socket` Redis client with zero-copy RESP2/RESP3 `ReadBuffer` decoding,
+/// `SharedBytes` pipelined command batching, async Pub/Sub push channel/callback routing, and
+/// pluggable TLS `CustomTransport` support.
+pub struct RespSocketClient {
+	proto: smart_socket.Protocol[^Value]
+	processor: smart_socket.MessageProcessor[^Value]
+	opts: smart_socket.ServerOptions
+	client: smart_socket.QuickClient[^Value]
+	customHandshake: ?((net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError)
+	customWg: sync.WaitGroup
+	customNextId: atomic.I64
+	usingCustom: Bool
+	session: ?smart_socket.Session
+	replyCh: Channel[^Value]
+	pushCh: Channel[^Value]
+	pushHandler: Mutex[?((^Value) -> Unit)]
+	readTimeoutMs: I64
+	protocol: I64
+	closed: Bool
+}
+
+def RespSocketClient {
+	/// Creates a new unconnected `RespSocketClient` with `maxDepth` RESP nesting limit.
+	pub fun New(maxDepth: I64) -> RespSocketClient {
+		let replyCh = Channel[^Value].New(1024)
+		let pushCh = Channel[^Value].New(256)
+		let pushHandler = Mutex[?((^Value) -> Unit)].New(.None)
+		let proto = RespClientProtocol(maxDepth)
+		let proc = smart_socket.MessageProcessor[^Value].FromHandler { _s, val =>
+			if IsRespPushValue(val) {
+				let cbOpt = pushHandler.With(h => *h)
+				if let .Some(cb) = cbOpt {
+					cb(val)
+				}
+				_ = pushCh.TrySend(val)
+			} else {
+				_ = replyCh.TrySend(val)
+			}
+		}
+		let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: 4_194_304 }
+		RespSocketClient{
+			proto: proto
+			processor: proc
+			opts: opts
+			client: smart_socket.QuickClient[^Value].New(proto, proc).WithOptions(opts)
+			customHandshake: .None
+			customWg: sync.WaitGroup.New()
+			customNextId: atomic.I64.New(1)
+			usingCustom: false
+			session: .None
+			replyCh: replyCh
+			pushCh: pushCh
+			pushHandler: pushHandler
+			readTimeoutMs: 5_000
+			protocol: 2
+			closed: false
+		}
+	}
+
+	/// Registers an asynchronous callback invoked for every RESP3 `.Push` or RESP2 Pub/Sub push frame.
+	pub fun WithPushHandler(self, handler: (^Value) -> Unit) -> RespSocketClient {
+		self.pushHandler.Set(.Some(handler))
+		self
+	}
+
+	/// Sets the reply/push wait timeout in milliseconds (`<= 0` defaults to 5000ms).
+	pub fun WithTimeoutMs(self, timeoutMs: I64) -> RespSocketClient {
+		let eff = if timeoutMs > 0 { timeoutMs } else { 5_000 }
+		var copy = self
+		copy.readTimeoutMs = eff
+		copy
+	}
+
+	/// Installs a pluggable `CustomTransport` handshake hook (e.g. `RedisTlsTransportAdapter(opts)`).
+	pub fun WithCustomTransport(
+		self,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> RespSocketClient {
+		var copy = self
+		copy.customHandshake = .Some(handshake)
+		copy.usingCustom = false
+		copy
+	}
+
+	fun ConnectCustom(
+		var self,
+		host: String,
+		port: I64,
+		addr: String,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> Unit ! RedisError {
+		var dialOpts = Options.Default()
+		dialOpts.host = host
+		dialOpts.port = port
+		dialOpts.readTimeoutMs = self.readTimeoutMs
+		var tcp = try ConnectPlainTcp(dialOpts)
+		let custom = match handshake(tcp) {
+			.Ok(ct) => ct
+			.Err(e) => {
+				tcp.Close()
+				return .Err(MapSocketErrorToRedis(e))
+			}
+		}
+		let sid = self.customNextId.FetchAdd(1)
+		let opts = self.opts
+		let proto = self.proto
+		let proc = self.processor
+		let plugins = List[smart_socket.Plugin[^Value]].New()
+		let sess = smart_socket.Session.New(sid, addr, true, opts, .None, .None)
+		self.session = .Some(sess)
+		self.usingCustom = true
+		self.closed = false
+		let wg = self.customWg
+		wg.Add(1)
+		_ = spawn {
+			smart_socket.RunCustomSession(sess, custom, opts, proto, plugins, proc)
+			wg.Done()
+		}
+		.Ok(.())
+	}
+
+	/// Connects to `host:port` over plain TCP or the configured `CustomTransport` hook.
+	pub fun Connect(var self, host: String, port: I64) -> Unit ! RedisError {
+		if port <= 0 || port > 65535 {
+			return .Err(CodecInvalidArgErr("invalid port: " + port.ToString()))
+		}
+		let addr = host + ":" + port.ToString()
+		if let .Some(handshake) = self.customHandshake {
+			return self.ConnectCustom(host, port, addr, handshake)
+		}
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				self.usingCustom = false
+				self.closed = false
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapSocketErrorToRedis(e))
+		}
+	}
+
+	fun ExecChecked(self, cmd: Command) -> ^Value ! RedisError {
+		let rep = try self.Exec(cmd)
+		if let .Some(err) = rep.IntoError() {
+			return .Err(err)
+		}
+		.Ok(rep)
+	}
+
+	fun NegotiateSession(var self, opts: Options) -> Unit ! RedisError {
+		if opts.protocol == 3 {
+			var cmd = Command.New("HELLO").Arg("3")
+			if opts.password.Len() > 0 {
+				let user = if opts.username.Len() > 0 {
+					opts.username
+				} else {
+					"default"
+				}
+				cmd = cmd.Arg("AUTH").Arg(user).Arg(opts.password)
+			}
+			_ = try self.ExecChecked(cmd)
+			self.protocol = 3
+		} else if opts.password.Len() > 0 {
+			let cmd = if opts.username.Len() > 0 {
+				Command.New("AUTH").Arg(opts.username).Arg(opts.password)
+			} else {
+				Command.New("AUTH").Arg(opts.password)
+			}
+			_ = try self.ExecChecked(cmd)
+		}
+		if opts.db > 0 {
+			_ = try self.ExecChecked(Command.New("SELECT").ArgI64(opts.db))
+		}
+		.Ok(.())
+	}
+
+	/// Connects using full Redis `Options` (automatically wiring `RedisTlsTransportAdapter` when
+	/// `opts.tlsEnabled == true`, followed by `HELLO 3` / `AUTH` / `SELECT`).
+	pub fun ConnectWithOptions(opts: Options) -> RespSocketClient ! RedisError {
+		if opts.port <= 0 || opts.port > 65535 {
+			return .Err(CodecInvalidArgErr("invalid port: " + opts.port.ToString()))
+		}
+		if opts.protocol != 2 && opts.protocol != 3 {
+			return .Err(CodecInvalidArgErr("unsupported RESP protocol version: " + opts.protocol.ToString()))
+		}
+		if opts.db < 0 {
+			return .Err(CodecInvalidArgErr("database index must be non-negative"))
+		}
+		var base = RespSocketClient.New(DEFAULT_MAX_DEPTH)
+		if opts.readTimeoutMs > 0 {
+			base.readTimeoutMs = opts.readTimeoutMs
+		}
+		var c = if opts.tlsEnabled {
+			base.WithCustomTransport(RedisTlsTransportAdapter(opts))
+		} else {
+			base
+		}
+		try c.Connect(opts.host, opts.port)
+		match c.NegotiateSession(opts) {
+			.Ok(_) => .Ok(c)
+			.Err(e) => {
+				c.Close()
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns the negotiated RESP protocol version (`2` or `3`).
+	@NoGC
+	pub fun Protocol(self) -> I64 {
+		self.protocol
+	}
+
+	fun WriteShared(self, shared: smart_socket.SharedBytes) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(CodecClosedErr("client is closed"))
+		}
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(CodecClosedErr("client is not connected"))
+		}
+		match sess.WriteShared(shared) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketErrorToRedis(e))
+		}
+	}
+
+	fun RecvReply(self) -> ^Value ! RedisError {
+		let waitMs = if self.readTimeoutMs > 0 {
+			self.readTimeoutMs
+		} else {
+			5_000
+		}
+		match self.replyCh.RecvTimeoutMs(waitMs) {
+			.Ok(v) => .Ok(v)
+			.Empty => .Err(CodecIoErr("timed out waiting for Redis reply"))
+			.Closed => .Err(CodecClosedErr("reply channel closed"))
+		}
+	}
+
+	/// Executes a single Redis command encoded via `SharedBytes` and returns the raw RESP reply.
+	pub fun Do(self, args: List[String]) -> ^Value ! RedisError {
+		if args.Len() == 0 {
+			return .Err(CodecInvalidArgErr("command arguments must not be empty"))
+		}
+		self.Exec(Command.FromArgs(args))
+	}
+
+	/// Executes a single `Command` via `SharedBytes` and returns the raw RESP reply.
+	pub fun Exec(self, cmd: Command) -> ^Value ! RedisError {
+		if cmd.Len() == 0 {
+			return .Err(CodecInvalidArgErr("command must not be empty"))
+		}
+		let shared = EncodeCommandShared(cmd)
+		try self.WriteShared(shared)
+		self.RecvReply()
+	}
+
+	/// Executes `SET <key> <value>` using zero-copy vectored I/O (`WriteVectoredSegments`)
+	/// so large values are never concatenated with the RESP header or trailing CRLF.
+	pub fun SetVectored(self, key: String, var value: List[U8]) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(CodecClosedErr("connection is closed"))
+		}
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(CodecClosedErr("client is not connected"))
+		}
+		try WriteSetVectored(sess, key, var value)
+		let rep = try self.RecvReply()
+		if let .Some(err) = rep.IntoError() {
+			return .Err(err)
+		}
+		ExpectOk(rep)
+	}
+
+	/// Executes a batch of commands in a single coalesced `SharedBytes` pipelined write and
+	/// collects all replies in order (async Pub/Sub pushes are routed separately to `pushCh`).
+	pub fun Pipeline(self, cmds: List[Command]) -> List[^Value] ! RedisError {
+		let n = cmds.Len()
+		let replies = List[^Value].WithCapacity(n)
+		if n == 0 {
+			return .Ok(replies)
+		}
+		var i: I64 = 0
+		for i < n {
+			if cmds[i].Len() == 0 {
+				return .Err(CodecInvalidArgErr("pipeline command must not be empty"))
+			}
+			i += 1
+		}
+		let batch = EncodePipelineShared(cmds)
+		try self.WriteShared(batch)
+		var j: I64 = 0
+		for j < n {
+			let rep = try self.RecvReply()
+			replies.Push(rep)
+			j += 1
+		}
+		.Ok(replies)
+	}
+
+	/// Sends `SUBSCRIBE <channels...>` via `SharedBytes` without blocking on subsequent pushes.
+	pub fun Subscribe(self, channels: List[String]) -> Unit ! RedisError {
+		if channels.Len() == 0 {
+			return .Err(CodecInvalidArgErr("channels must not be empty"))
+		}
+		let cmd = Command.New("SUBSCRIBE").Args(channels)
+		let shared = EncodeCommandShared(cmd)
+		self.WriteShared(shared)
+	}
+
+	/// Publishes `message` to `channel` and returns the subscriber count.
+	pub fun Publish(self, channel: String, message: String) -> I64 ! RedisError {
+		let rep = try self.ExecChecked(Command.New("PUBLISH").Arg(channel).Arg(message))
+		match rep.AsInt() {
+			.Some(n) => .Ok(n)
+			.None => .Err(CodecTypeMismatchErr("expected integer reply from PUBLISH"))
+		}
+	}
+
+	/// Waits for the next asynchronous RESP3 `.Push` or RESP2 Pub/Sub push frame up to `timeoutMs`.
+	pub fun RecvPush(self, timeoutMs: I64) -> ^Value ! RedisError {
+		let waitMs = if timeoutMs > 0 {
+			timeoutMs
+		} else {
+			self.readTimeoutMs
+		}
+		match self.pushCh.RecvTimeoutMs(waitMs) {
+			.Ok(v) => .Ok(v)
+			.Empty => .Err(CodecIoErr("timed out waiting for Redis push frame"))
+			.Closed => .Err(CodecClosedErr("push channel closed"))
+		}
+	}
+
+	/// Closes the underlying `smart-socket` session cleanly (idempotent).
+	pub fun Close(var self) {
+		if self.closed {
+			return
+		}
+		self.closed = true
+		if self.usingCustom {
+			if let .Some(s) = self.session {
+				s.Close(true)
+			}
+			self.customWg.Wait()
+		} else {
+			self.client.Close()
+		}
+		self.session = .None
+	}
+}

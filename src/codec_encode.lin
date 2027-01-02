@@ -1,0 +1,299 @@
+//! RESP2/RESP3 `Value` wire-format encoders (`Encode`, `TryEncode`, `EncodeWithProtocol`, `EncodeValueInto`).
+
+import std.strings
+
+fun EstimateSeqWireLen(items: List[^Value], depth: I64) -> I64 {
+	var total = 3 + DecimalLenNonNeg(items.Len())
+	var i: I64 = 0
+	for i < items.Len() {
+		total += EstimateRespWireLen(items[i], depth + 1)
+		i += 1
+	}
+	total
+}
+
+fun EstimateMapWireLen(entries: List[MapEntry], depth: I64) -> I64 {
+	var total = 3 + DecimalLenNonNeg(entries.Len())
+	var i: I64 = 0
+	for i < entries.Len() {
+		total += EstimateRespWireLen(entries[i].key, depth + 1) + EstimateRespWireLen(entries[i].value, depth + 1)
+		i += 1
+	}
+	total
+}
+
+fun EstimateRespWireLen(val: ^Value, depth: I64) -> I64 {
+	if depth > 8 {
+		return 32
+	}
+	match *val {
+		.SimpleString(s) => s.Len() + 3
+		.SimpleError(s) => s.Len() + 3
+		.Integer(_) => 12
+		.BulkString(s) => 5 + DecimalLenNonNeg(s.Len()) + s.Len()
+		.BulkError(s) => 5 + DecimalLenNonNeg(s.Len()) + s.Len()
+		.Null => 5
+		.Boolean(_) => 4
+		.Double(_) => 24
+		.BigNumber(s) => s.Len() + 3
+		.VerbatimString{ encoding: enc; data: d } => 6 + DecimalLenNonNeg(enc.Len() + 1 + d.Len()) + enc.Len() + d.Len()
+		.Array(items) => EstimateSeqWireLen(items, depth)
+		.Set(items) => EstimateSeqWireLen(items, depth)
+		.Push(items) => EstimateSeqWireLen(items, depth)
+		.Map(entries) => EstimateMapWireLen(entries, depth)
+		.Attribute(entries) => EstimateMapWireLen(entries, depth)
+	}
+}
+
+/// Encodes a RESP2/RESP3 `Value` into its wire-format byte string.
+///
+/// Returns an empty string if `val` cannot be encoded (for example a `SimpleString`
+/// containing CR/LF). Use `TryEncode` / `EncodeWithProtocol` to receive the error.
+pub fun Encode(val: ^Value) -> String {
+	match EncodeWithProtocol(val, 3) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+}
+
+/// Encodes `val` as RESP3, returning an error for values that violate the RESP wire format.
+pub fun TryEncode(val: ^Value) -> String ! RedisError {
+	EncodeWithProtocol(val, 3)
+}
+
+/// Encodes `val` using the requested RESP protocol version (`2` or `3`).
+///
+/// In RESP2 mode, `.Null` is encoded as the RESP2 null bulk string (`$-1\r\n`) and
+/// RESP3-only value types are rejected with `InvalidArgument`.
+pub fun EncodeWithProtocol(val: ^Value, protocol: I64) -> String ! RedisError {
+	if protocol != 2 && protocol != 3 {
+		return .Err(CodecInvalidArgErr("unsupported RESP protocol version: " + protocol.ToString()))
+	}
+	let sb = StringBuilder.WithCapacity(EstimateRespWireLen(val, 0))
+	try EncodeToProtocol(val, protocol, sb)
+	.Ok(sb.Build())
+}
+
+/// Appends the wire-format encoding of `val` directly into `out` without intermediate `String` allocation.
+fun EncodeValueInto(out: List[U8], val: ^Value, protocol: I64) -> Unit ! RedisError {
+	if protocol != 2 && protocol != 3 {
+		return .Err(CodecInvalidArgErr("unsupported RESP protocol version: " + protocol.ToString()))
+	}
+	out.Reserve(EstimateRespWireLen(val, 0))
+	EncodeValueBytes(out, val, protocol)
+}
+
+fun EncodeValueBytes(out: List[U8], val: ^Value, protocol: I64) -> Unit ! RedisError {
+	match *val {
+		.SimpleString(s) => {
+			if HasCrOrLf(s) {
+				return .Err(CodecInvalidArgErr("SimpleString must not contain CR or LF"))
+			}
+			out.Push(b'+')
+			if s.Len() > 0 {
+				out.AppendSlice(s.Bytes())
+			}
+			out.Push(b'\r')
+			out.Push(b'\n')
+		}
+		.SimpleError(s) => {
+			if HasCrOrLf(s) {
+				return .Err(CodecInvalidArgErr("SimpleError must not contain CR or LF"))
+			}
+			out.Push(b'-')
+			if s.Len() > 0 {
+				out.AppendSlice(s.Bytes())
+			}
+			out.Push(b'\r')
+			out.Push(b'\n')
+		}
+		.Integer(n) => {
+			out.Push(b':')
+			AppendI64Bytes(out, n)
+			out.Push(b'\r')
+			out.Push(b'\n')
+		}
+		.BulkString(s) => {
+			let b = s.Bytes()
+			out.Push(b'$')
+			AppendNonNegI64Bytes(out, b.Len())
+			out.Push(b'\r')
+			out.Push(b'\n')
+			if b.Len() > 0 {
+				out.AppendSlice(b)
+			}
+			out.Push(b'\r')
+			out.Push(b'\n')
+		}
+		.Array(items) => {
+			out.Push(b'*')
+			AppendNonNegI64Bytes(out, items.Len())
+			out.Push(b'\r')
+			out.Push(b'\n')
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeValueBytes(out, items[i], protocol)
+				i += 1
+			}
+		}
+		.Null => {
+			if protocol == 2 {
+				out.AppendSlice(b"$-1\r\n")
+			} else {
+				out.AppendSlice(b"_\r\n")
+			}
+		}
+		_ => {
+			let sb = StringBuilder.WithCapacity(EstimateRespWireLen(val, 0))
+			try EncodeToProtocol(val, protocol, sb)
+			let wire = sb.Build()
+			out.AppendSlice(wire.Bytes())
+		}
+	}
+	.Ok(.())
+}
+
+fun EncodeSeqToProtocol(prefix: U8, items: List[^Value], protocol: I64, sb: StringBuilder) -> Unit ! RedisError {
+	sb.AppendByte(prefix)
+	sb.AppendI64(items.Len())
+	sb.Append("\r\n")
+	var i: I64 = 0
+	for i < items.Len() {
+		try EncodeToProtocol(items[i], protocol, sb)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun EncodeMapToProtocol(prefix: U8, entries: List[MapEntry], protocol: I64, sb: StringBuilder) -> Unit ! RedisError {
+	sb.AppendByte(prefix)
+	sb.AppendI64(entries.Len())
+	sb.Append("\r\n")
+	var i: I64 = 0
+	for i < entries.Len() {
+		try EncodeToProtocol(entries[i].key, protocol, sb)
+		try EncodeToProtocol(entries[i].value, protocol, sb)
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Appends the wire-format encoding of `val` into `sb`.
+fun EncodeToProtocol(val: ^Value, protocol: I64, sb: StringBuilder) -> Unit ! RedisError {
+	match *val {
+		.SimpleString(s) => {
+			if HasCrOrLf(s) {
+				return .Err(CodecInvalidArgErr("SimpleString must not contain CR or LF"))
+			}
+			sb.AppendByte(b'+')
+			sb.Append(s)
+			sb.Append("\r\n")
+		}
+		.SimpleError(s) => {
+			if HasCrOrLf(s) {
+				return .Err(CodecInvalidArgErr("SimpleError must not contain CR or LF"))
+			}
+			sb.AppendByte(b'-')
+			sb.Append(s)
+			sb.Append("\r\n")
+		}
+		.Integer(n) => {
+			sb.AppendByte(b':')
+			sb.AppendI64(n)
+			sb.Append("\r\n")
+		}
+		.BulkString(s) => {
+			sb.AppendByte(b'$')
+			sb.AppendI64(s.Len())
+			sb.Append("\r\n")
+			sb.Append(s)
+			sb.Append("\r\n")
+		}
+		.Array(items) => return EncodeSeqToProtocol(b'*', items, protocol, sb)
+		.Null => {
+			if protocol == 2 {
+				sb.Append("$-1\r\n")
+			} else {
+				sb.Append("_\r\n")
+			}
+		}
+		.Boolean(b) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Boolean is not valid in RESP2"))
+			}
+			sb.Append(if b { "#t\r\n" } else { "#f\r\n" })
+		}
+		.Double(f) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Double is not valid in RESP2"))
+			}
+			sb.AppendByte(b',')
+			sb.Append(FormatRespDouble(f))
+			sb.Append("\r\n")
+		}
+		.BigNumber(s) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("BigNumber is not valid in RESP2"))
+			}
+			if !IsValidBigNumber(s) {
+				return .Err(CodecInvalidArgErr("BigNumber must be a signed base-10 integer"))
+			}
+			sb.AppendByte(b'(')
+			sb.Append(s)
+			sb.Append("\r\n")
+		}
+		.BulkError(s) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("BulkError is not valid in RESP2"))
+			}
+			sb.AppendByte(b'!')
+			sb.AppendI64(s.Len())
+			sb.Append("\r\n")
+			sb.Append(s)
+			sb.Append("\r\n")
+		}
+		.VerbatimString{ encoding: enc; data: d } => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("VerbatimString is not valid in RESP2"))
+			}
+			if enc.Len() != 3 {
+				return .Err(CodecInvalidArgErr("VerbatimString encoding must be exactly 3 bytes"))
+			}
+			if HasCrOrLf(enc) || enc.Contains(":") {
+				return .Err(CodecInvalidArgErr("VerbatimString encoding must not contain CR, LF, or ':'"))
+			}
+			sb.AppendByte(b'=')
+			sb.AppendI64(enc.Len() + 1 + d.Len())
+			sb.Append("\r\n")
+			sb.Append(enc)
+			sb.AppendByte(b':')
+			sb.Append(d)
+			sb.Append("\r\n")
+		}
+		.Map(entries) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Map is not valid in RESP2"))
+			}
+			return EncodeMapToProtocol(b'%', entries, protocol, sb)
+		}
+		.Set(items) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Set is not valid in RESP2"))
+			}
+			return EncodeSeqToProtocol(b'~', items, protocol, sb)
+		}
+		.Push(items) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Push is not valid in RESP2"))
+			}
+			return EncodeSeqToProtocol(b'>', items, protocol, sb)
+		}
+		.Attribute(entries) => {
+			if protocol == 2 {
+				return .Err(CodecInvalidArgErr("Attribute is not valid in RESP2"))
+			}
+			return EncodeMapToProtocol(b'|', entries, protocol, sb)
+		}
+	}
+	.Ok(.())
+}

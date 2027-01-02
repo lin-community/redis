@@ -1,0 +1,356 @@
+//! Zero-copy RESP2/RESP3 slice cursor shared by streaming `Decoder` and `smart-socket` framing.
+
+struct RespSliceCursor {
+	data: Slice[U8]
+	pos: I64
+	maxDepth: I64
+}
+
+def RespSliceCursor {
+	fun ReadLineRange(var self) -> ?struct(I64, I64) ! RedisError {
+		let total = self.data.Len()
+		let start = self.pos
+		if start >= total {
+			return .Ok(.None)
+		}
+		let maxAllowed = if total - start > MAX_LINE_LEN + 1 {
+			start + MAX_LINE_LEN + 1
+		} else {
+			total
+		}
+		let idx = FindCrOrLfSlice(self.data, start, maxAllowed)
+		if idx < maxAllowed {
+			if self.data[idx] != b'\r' {
+				return .Err(CodecProtoErr("unexpected bare LF without CR in RESP line"))
+			}
+			if idx - start > MAX_LINE_LEN {
+				return .Err(CodecProtoErr("RESP line exceeds maximum length"))
+			}
+			if total - idx < 2 {
+				return .Ok(.None)
+			}
+			if self.data[idx + 1] != b'\n' {
+				return .Err(CodecProtoErr("expected LF after CR in RESP line"))
+			}
+			self.pos = idx + 2
+			return .Ok(.Some(.(start, idx)))
+		}
+		if maxAllowed - start > MAX_LINE_LEN {
+			return .Err(CodecProtoErr("RESP line exceeds maximum length"))
+		}
+		.Ok(.None)
+	}
+
+	fun ReadLine(var self) -> ?String ! RedisError {
+		let r = match try self.ReadLineRange() {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		let n = r.1 - r.0
+		if n == 0 {
+			return .Ok(.Some(""))
+		}
+		// Zero-alloc fast paths for the two most common Redis simple-string replies.
+		if n == 2 && self.data[r.0] == b'O' && self.data[r.0 + 1] == b'K' {
+			return .Ok(.Some("OK"))
+		}
+		if n == 4 && self.data[r.0] == b'P' && self.data[r.0 + 1] == b'O' &&
+				self.data[r.0 + 2] == b'N' && self.data[r.0 + 3] == b'G' {
+			return .Ok(.Some("PONG"))
+		}
+		.Ok(.Some(String.FromBytes(self.data[r.0..r.1])))
+	}
+
+	fun ReadStrictI64Line(var self, errLabel: String) -> ?I64 ! RedisError {
+		let total = self.data.Len()
+		let start = self.pos
+		if start >= total {
+			return .Ok(.None)
+		}
+		let fast = ParseStrictI64LineFast(self.data, start, total)
+		if fast.status == 1 {
+			self.pos = fast.nextPos
+			return .Ok(.Some(fast.value))
+		}
+		if fast.status == 0 {
+			return .Ok(.None)
+		}
+		self.ReadStrictI64LineSlow(errLabel)
+	}
+
+	@Cold
+	fun ReadStrictI64LineSlow(var self, errLabel: String) -> ?I64 ! RedisError {
+		let r = match try self.ReadLineRange() {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		match ParseStrictI64SliceRange(self.data, r.0, r.1) {
+			.Some(v) => .Ok(.Some(v))
+			.None => .Err(CodecProtoErrDetail(errLabel, String.FromBytes(self.data[r.0..r.1])))
+		}
+	}
+
+	fun ReadExactCrlf(var self, n: I64) -> ?String ! RedisError {
+		let avail = self.data.Len() - self.pos
+		if avail < 2 || avail - 2 < n {
+			return .Ok(.None)
+		}
+		let start = self.pos
+		let end = start + n
+		if self.data[end] != b'\r' || self.data[end + 1] != b'\n' {
+			return .Err(CodecProtoErr("missing CRLF terminator after bulk payload"))
+		}
+		let text = if n == 0 {
+			""
+		} else {
+			String.FromBytes(self.data[start..end])
+		}
+		self.pos = end + 2
+		.Ok(.Some(text))
+	}
+
+	fun ParseBulk(var self, isError: Bool) -> ?^Value ! RedisError {
+		let total = self.data.Len()
+		let fast = ParseStrictI64LineFast(self.data, self.pos, total)
+		let n = if fast.status == 1 {
+			self.pos = fast.nextPos
+			fast.value
+		} else if fast.status == 0 {
+			return .Ok(.None)
+		} else {
+			match try self.ReadStrictI64LineSlow("invalid bulk length: ") {
+				.Some(v) => v
+				.None => return .Ok(.None)
+			}
+		}
+		if n == -1 && !isError {
+			return .Ok(.Some(box Value.Null))
+		}
+		if n < 0 || n > MAX_BULK_LEN {
+			return .Err(CodecProtoErrI64("bulk length out of range: ", n))
+		}
+		let start = self.pos
+		let avail = total - start
+		if avail < 2 || avail - 2 < n {
+			return .Ok(.None)
+		}
+		let end = start + n
+		if self.data[end] != b'\r' || self.data[end + 1] != b'\n' {
+			return .Err(CodecProtoErr("missing CRLF terminator after bulk payload"))
+		}
+		let body = if n == 0 {
+			""
+		} else {
+			String.FromBytes(self.data[start..end])
+		}
+		self.pos = end + 2
+		if isError {
+			return .Ok(.Some(box Value.BulkError(body)))
+		}
+		.Ok(.Some(box Value.BulkString(body)))
+	}
+
+	fun ParseVerbatim(var self) -> ?^Value ! RedisError {
+		let n = match try self.ReadStrictI64Line("invalid verbatim string length: ") {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if n < 4 || n > MAX_BULK_LEN {
+			return .Err(CodecProtoErrI64("verbatim string length out of range: ", n))
+		}
+		let raw = match try self.ReadExactCrlf(n) {
+			.Some(s) => s
+			.None => return .Ok(.None)
+		}
+		if raw.ByteAt(3) != b':' {
+			return .Err(CodecProtoErr("verbatim string missing ':' after 3-byte encoding"))
+		}
+		.Ok(.Some(box Value.VerbatimString{ encoding: raw.Slice(0, 3); data: raw.Slice(4, raw.Len()) }))
+	}
+
+	/// `kind`: 0 = Array (`*`), 1 = Set (`~`), 2 = Push (`>`).
+	fun ParseSeq(var self, depth: I64, kind: I64) -> ?^Value ! RedisError {
+		let count = match try self.ReadStrictI64Line("invalid aggregate length: ") {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if count == -1 && kind == 0 {
+			return .Ok(.Some(box Value.Null))
+		}
+		if count < 0 || count > MAX_AGGREGATE_LEN {
+			return .Err(CodecProtoErrI64("aggregate length out of range: ", count))
+		}
+		let maxByBytes = (self.data.Len() - self.pos) / 3
+		var cap = if count < 4096 { count } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
+		let items = List[^Value].WithCapacity(cap)
+		var i: I64 = 0
+		for i < count {
+			let elem = match try self.ParseValue(depth + 1) {
+				.Some(v) => v
+				.None => return .Ok(.None)
+			}
+			items.Push(elem)
+			i += 1
+		}
+		if kind == 1 {
+			return .Ok(.Some(box Value.Set(items)))
+		}
+		if kind == 2 {
+			return .Ok(.Some(box Value.Push(items)))
+		}
+		.Ok(.Some(box Value.Array(items)))
+	}
+
+	fun ParseMap(var self, depth: I64, isAttribute: Bool) -> ?^Value ! RedisError {
+		let pairs = match try self.ReadStrictI64Line("invalid map length: ") {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
+			return .Err(CodecProtoErrI64("map length out of range: ", pairs))
+		}
+		let maxByBytes = (self.data.Len() - self.pos) / 6
+		var cap = if pairs < 4096 { pairs } else { 4096 }
+		if maxByBytes < cap {
+			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
+		}
+		let entries = List[MapEntry].WithCapacity(cap)
+		var i: I64 = 0
+		for i < pairs {
+			let k = match try self.ParseValue(depth + 1) {
+				.Some(v) => v
+				.None => return .Ok(.None)
+			}
+			let v = match try self.ParseValue(depth + 1) {
+				.Some(val) => val
+				.None => return .Ok(.None)
+			}
+			entries.Push(MapEntry{ key: k; value: v })
+			i += 1
+		}
+		if isAttribute {
+			return .Ok(.Some(box Value.Attribute(entries)))
+		}
+		.Ok(.Some(box Value.Map(entries)))
+	}
+
+	fun ParseNull(var self) -> ?^Value ! RedisError {
+		let r = match try self.ReadLineRange() {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if r.1 != r.0 {
+			return .Err(CodecProtoErrDetail("invalid RESP3 null payload: ", String.FromBytes(self.data[r.0..r.1])))
+		}
+		.Ok(.Some(box Value.Null))
+	}
+
+	fun ParseBool(var self) -> ?^Value ! RedisError {
+		let r = match try self.ReadLineRange() {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if r.1 - r.0 == 1 {
+			let ch = self.data[r.0]
+			if ch == b't' {
+				return .Ok(.Some(box Value.Boolean(true)))
+			}
+			if ch == b'f' {
+				return .Ok(.Some(box Value.Boolean(false)))
+			}
+		}
+		.Err(CodecProtoErrDetail("invalid RESP3 boolean: ", String.FromBytes(self.data[r.0..r.1])))
+	}
+
+	fun ParseDouble(var self) -> ?^Value ! RedisError {
+		let line = match try self.ReadLine() {
+			.Some(s) => s
+			.None => return .Ok(.None)
+		}
+		match ParseRespDouble(line) {
+			.Some(v) => .Ok(.Some(box Value.Double(v)))
+			.None => .Err(CodecProtoErrDetail("invalid RESP3 double: ", line))
+		}
+	}
+
+	fun ParseBigNumber(var self) -> ?^Value ! RedisError {
+		let line = match try self.ReadLine() {
+			.Some(s) => s
+			.None => return .Ok(.None)
+		}
+		if !IsValidBigNumber(line) {
+			return .Err(CodecProtoErrDetail("invalid RESP3 big number: ", line))
+		}
+		.Ok(.Some(box Value.BigNumber(line)))
+	}
+
+	fun ParseValue(var self, depth: I64) -> ?^Value ! RedisError {
+		if depth > self.maxDepth {
+			return .Err(CodecProtoErr("maximum RESP nesting depth exceeded"))
+		}
+		if self.pos >= self.data.Len() {
+			return .Ok(.None)
+		}
+		let prefix = self.data[self.pos]
+		self.pos += 1
+		match prefix {
+			b'$' => self.ParseBulk(false)
+			b'+' => {
+				let line = match try self.ReadLine() {
+					.Some(s) => s
+					.None => return .Ok(.None)
+				}
+				.Ok(.Some(box Value.SimpleString(line)))
+			}
+			b':' => {
+				let n = match try self.ReadStrictI64Line("invalid RESP integer: ") {
+					.Some(v) => v
+					.None => return .Ok(.None)
+				}
+				.Ok(.Some(box Value.Integer(n)))
+			}
+			b'*' => self.ParseSeq(depth, 0)
+			b'-' => {
+				let line = match try self.ReadLine() {
+					.Some(s) => s
+					.None => return .Ok(.None)
+				}
+				.Ok(.Some(box Value.SimpleError(line)))
+			}
+			b'_' => self.ParseNull()
+			b'!' => self.ParseBulk(true)
+			b'=' => self.ParseVerbatim()
+			b'~' => self.ParseSeq(depth, 1)
+			b'>' => self.ParseSeq(depth, 2)
+			b'%' => self.ParseMap(depth, false)
+			b'|' => self.ParseMap(depth, true)
+			b'#' => self.ParseBool()
+			b',' => self.ParseDouble()
+			b'(' => self.ParseBigNumber()
+			_ => .Err(CodecProtoErr("unknown RESP type prefix byte: " + prefix.ToString()))
+		}
+	}
+}
+
+/// Zero-copy RESP2/RESP3 frame decoder operating directly on a byte slice (e.g. `ReadBuffer.ReadableSlice()`).
+///
+/// Returns `.Ok(.Some((val, consumedBytes)))` when a full frame is available, or `.Ok(.None)` when
+/// more bytes are required.
+pub fun TryDecodeRespSlice(data: Slice[U8], maxDepth: I64) -> ?struct(^Value, I64) ! RedisError {
+	if data.Len() == 0 {
+		return .Ok(.None)
+	}
+	let lim = if maxDepth < 1 {
+		DEFAULT_MAX_DEPTH
+	} else {
+		maxDepth
+	}
+	var cur = RespSliceCursor{ data: data; pos: 0; maxDepth: lim }
+	match try cur.ParseValue(0) {
+		.Some(v) => .Ok(.Some(.(v, cur.pos)))
+		.None => .Ok(.None)
+	}
+}

@@ -1,0 +1,385 @@
+//! Fluent Redis `Command` builder and zero-allocation RESP command wire encoders.
+
+import std.strings
+
+@Inline
+fun DecimalLenNonNeg(n: I64) -> I64 {
+	if n < 10 {
+		return 1
+	}
+	if n < 100 {
+		return 2
+	}
+	if n < 1000 {
+		return 3
+	}
+	if n < 10000 {
+		return 4
+	}
+	if n < 100000 {
+		return 5
+	}
+	if n < 1000000 {
+		return 6
+	}
+	if n < 10000000 {
+		return 7
+	}
+	if n < 100000000 {
+		return 8
+	}
+	if n < 1000000000 {
+		return 9
+	}
+	20
+}
+
+/// Appends base-10 ASCII digits of non-negative `n` directly to `out` with zero allocations.
+@Inline
+fun AppendNonNegI64Bytes(out: List[U8], n: I64) {
+	if n < 10 {
+		out.Push((b'0' as I64 + n) as U8)
+		return
+	}
+	if n < 100 {
+		out.Push((b'0' as I64 + n / 10) as U8)
+		out.Push((b'0' as I64 + n % 10) as U8)
+		return
+	}
+	if n < 1000 {
+		let q = n / 10
+		out.Push((b'0' as I64 + q / 10) as U8)
+		out.Push((b'0' as I64 + q % 10) as U8)
+		out.Push((b'0' as I64 + n % 10) as U8)
+		return
+	}
+	if n < 10000 {
+		let hi = n / 100
+		let lo = n % 100
+		out.Push((b'0' as I64 + hi / 10) as U8)
+		out.Push((b'0' as I64 + hi % 10) as U8)
+		out.Push((b'0' as I64 + lo / 10) as U8)
+		out.Push((b'0' as I64 + lo % 10) as U8)
+		return
+	}
+	AppendNonNegI64BytesSlow(out, n)
+}
+
+@Cold
+fun AppendNonNegI64BytesSlow(out: List[U8], n: I64) {
+	var digits: Array[U8, 20] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8,
+	]
+	var v = n
+	var k: I64 = 0
+	for v > 0 {
+		digits[k] = (b'0' as I64 + v % 10) as U8
+		v /= 10
+		k += 1
+	}
+	for k > 0 {
+		k -= 1
+		out.Push(digits[k])
+	}
+}
+
+fun AppendI64Bytes(out: List[U8], n: I64) {
+	if n == -9223372036854775807 - 1 {
+		out.AppendSlice(b"-9223372036854775808")
+		return
+	}
+	if n < 0 {
+		out.Push(b'-')
+		AppendNonNegI64Bytes(out, -n)
+		return
+	}
+	AppendNonNegI64Bytes(out, n)
+}
+
+fun EstimateCommandWireLen(args: List[String]) -> I64 {
+	let n = args.Len()
+	var total = 3 + DecimalLenNonNeg(n)
+	var i: I64 = 0
+	for i < n {
+		let alen = args[i].Len()
+		total += 5 + DecimalLenNonNeg(alen) + alen
+		i += 1
+	}
+	total
+}
+
+/// Appends one RESP command (array of bulk strings) directly into `out` without clearing.
+pub fun AppendCommandBytes(out: List[U8], args: Slice[String]) {
+	let n = args.Len()
+	var total = 3 + DecimalLenNonNeg(n)
+	var i: I64 = 0
+	for i < n {
+		let alen = args[i].Len()
+		total += 5 + DecimalLenNonNeg(alen) + alen
+		i += 1
+	}
+	out.Reserve(total)
+	AppendCommandBytesUnreserved(out, args)
+}
+
+@Inline
+fun WriteNonNegI64Arr(var buf: Array[U8, 64], pos: I64, n: I64) -> I64 {
+	var k = pos
+	if n < 10 {
+		buf[k] = (b'0' as I64 + n) as U8
+		return k + 1
+	}
+	if n < 100 {
+		buf[k] = (b'0' as I64 + n / 10) as U8
+		buf[k + 1] = (b'0' as I64 + n % 10) as U8
+		return k + 2
+	}
+	if n < 1000 {
+		let q = n / 10
+		buf[k] = (b'0' as I64 + q / 10) as U8
+		buf[k + 1] = (b'0' as I64 + q % 10) as U8
+		buf[k + 2] = (b'0' as I64 + n % 10) as U8
+		return k + 3
+	}
+	if n < 10000 {
+		let hi = n / 100
+		let lo = n % 100
+		buf[k] = (b'0' as I64 + hi / 10) as U8
+		buf[k + 1] = (b'0' as I64 + hi % 10) as U8
+		buf[k + 2] = (b'0' as I64 + lo / 10) as U8
+		buf[k + 3] = (b'0' as I64 + lo % 10) as U8
+		return k + 4
+	}
+	var digits: Array[U8, 20] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8,
+	]
+	var v = n
+	var d: I64 = 0
+	for v > 0 {
+		digits[d] = (b'0' as I64 + v % 10) as U8
+		v /= 10
+		d += 1
+	}
+	for d > 0 {
+		d -= 1
+		buf[k] = digits[d]
+		k += 1
+	}
+	k
+}
+
+@Inline
+fun AppendCommandBytesUnreserved(out: List[U8], args: Slice[String]) {
+	let n = args.Len()
+	var hdr: Array[U8, 64] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	var pos: I64 = 0
+	hdr[0] = b'*'
+	pos = WriteNonNegI64Arr(var hdr, 1, n)
+	hdr[pos] = b'\r'
+	hdr[pos + 1] = b'\n'
+	pos += 2
+	var i: I64 = 0
+	for i < n {
+		let ab = args[i].Bytes()
+		let alen = ab.Len()
+		if pos + 24 > 64 {
+			out.AppendSlice(hdr[0..pos])
+			pos = 0
+		}
+		hdr[pos] = b'$'
+		pos = WriteNonNegI64Arr(var hdr, pos + 1, alen)
+		hdr[pos] = b'\r'
+		hdr[pos + 1] = b'\n'
+		pos += 2
+		if alen > 0 && pos + alen + 2 <= 64 {
+			var j: I64 = 0
+			for j < alen {
+				hdr[pos + j] = ab[j]
+				j += 1
+			}
+			pos += alen
+			hdr[pos] = b'\r'
+			hdr[pos + 1] = b'\n'
+			pos += 2
+		} else {
+			out.AppendSlice(hdr[0..pos])
+			pos = 0
+			if alen > 0 {
+				out.AppendSlice(ab)
+			}
+			hdr[0] = b'\r'
+			hdr[1] = b'\n'
+			pos = 2
+		}
+		i += 1
+	}
+	if pos > 0 {
+		out.AppendSlice(hdr[0..pos])
+	}
+}
+
+/// Encodes a Redis command directly into caller-provided `out` (clears `out` first).
+/// Achieves `0 B/op`, `0 allocs/op` once `out` has sufficient capacity.
+pub fun EncodeCommandInto(out: List[U8], args: Slice[String]) {
+	out.Clear()
+	AppendCommandBytes(out, args)
+}
+
+/// Encodes a batch of pipelined commands directly into caller-provided `out` (clears `out` first).
+/// Achieves `0 B/op`, `0 allocs/op` once `out` has sufficient capacity.
+pub fun EncodePipelineInto(out: List[U8], cmds: Slice[Command]) {
+	out.Clear()
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < cmds.Len() {
+		total += EstimateCommandWireLen(cmds[i].args)
+		i += 1
+	}
+	out.Reserve(total)
+	i = 0
+	for i < cmds.Len() {
+		AppendCommandBytesUnreserved(out, cmds[i].args.AsSlice())
+		i += 1
+	}
+}
+
+@Inline
+fun AppendCommandTo(sb: StringBuilder, args: List[String]) {
+	let n = args.Len()
+	var hdr: Array[U8, 64] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	hdr[0] = b'*'
+	var pos = WriteNonNegI64Arr(var hdr, 1, n)
+	hdr[pos] = b'\r'
+	hdr[pos + 1] = b'\n'
+	pos += 2
+	var i: I64 = 0
+	for i < n {
+		let ab = args[i].Bytes()
+		let alen = ab.Len()
+		if pos + 24 > 64 {
+			sb.AppendSlice(hdr[0..pos])
+			pos = 0
+		}
+		hdr[pos] = b'$'
+		pos = WriteNonNegI64Arr(var hdr, pos + 1, alen)
+		hdr[pos] = b'\r'
+		hdr[pos + 1] = b'\n'
+		pos += 2
+		if alen > 0 && pos + alen + 2 <= 64 {
+			var j: I64 = 0
+			for j < alen {
+				hdr[pos + j] = ab[j]
+				j += 1
+			}
+			pos += alen
+			hdr[pos] = b'\r'
+			hdr[pos + 1] = b'\n'
+			pos += 2
+		} else {
+			sb.AppendSlice(hdr[0..pos])
+			pos = 0
+			if alen > 0 {
+				sb.Append(args[i])
+			}
+			hdr[0] = b'\r'
+			hdr[1] = b'\n'
+			pos = 2
+		}
+		i += 1
+	}
+	if pos > 0 {
+		sb.AppendSlice(hdr[0..pos])
+	}
+}
+
+/// Encodes a Redis command (array of bulk strings) in RESP wire format.
+pub fun EncodeCommand(args: List[String]) -> String {
+	let sb = StringBuilder.WithCapacity(EstimateCommandWireLen(args))
+	AppendCommandTo(sb, args)
+	sb.Build()
+}
+
+/// Fluent Redis command builder for constructing and encoding RESP commands.
+pub struct Command {
+	pub args: List[String]
+}
+
+def Command {
+	/// Creates a new `Command` starting with command `name`.
+	pub fun New(name: String) -> Command {
+		let list: List[String] = [name]
+		Command{ args: list }
+	}
+
+	/// Creates a `Command` from an existing argument list.
+	pub fun FromArgs(args: List[String]) -> Command {
+		let copy: List[String] = List[String].WithCapacity(args.Len())
+		var i = 0
+		for i < args.Len() {
+			copy.Push(args[i])
+			i += 1
+		}
+		Command{ args: copy }
+	}
+
+	/// Appends a string argument and returns `self` for chaining.
+	pub fun Arg(self, val: String) -> Command {
+		self.args.Push(val)
+		self
+	}
+
+	/// Appends an `I64` argument formatted as base-10 text.
+	pub fun ArgI64(self, val: I64) -> Command {
+		self.args.Push(val.ToString())
+		self
+	}
+
+	/// Appends an `F64` argument formatted as text.
+	pub fun ArgF64(self, val: F64) -> Command {
+		self.args.Push(FormatRespDouble(val))
+		self
+	}
+
+	/// Appends a `Bool` argument (`"1"` or `"0"`).
+	pub fun ArgBool(self, val: Bool) -> Command {
+		self.args.Push(if val { "1" } else { "0" })
+		self
+	}
+
+	/// Appends all strings from `vals`.
+	pub fun Args(self, vals: List[String]) -> Command {
+		var i = 0
+		for i < vals.Len() {
+			self.args.Push(vals[i])
+			i += 1
+		}
+		self
+	}
+
+	/// Returns the number of command tokens (including the command name).
+	pub fun Len(self) -> I64 {
+		self.args.Len()
+	}
+
+	/// Encodes this command into RESP wire format.
+	pub fun Encode(self) -> String {
+		EncodeCommand(self.args)
+	}
+
+	/// Encodes this command directly into caller-provided `out` (`0 allocs` once sized).
+	pub fun EncodeInto(self, out: List[U8]) {
+		EncodeCommandInto(out, self.args.AsSlice())
+	}
+}

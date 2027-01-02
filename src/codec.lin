@@ -1,803 +1,6 @@
-//! Complete RESP2 and RESP3 streaming encoder, decoder, and command builder.
+//! Streaming buffered RESP2/RESP3 `Decoder` and top-level decode entrypoints.
 
-import core.bits
-import core.mem
 import std.io
-import std.strings
-
-const DEFAULT_MAX_DEPTH: I64 = 128
-const MAX_BULK_LEN: I64 = 536870912 // 512 MiB Redis protocol limit
-const MAX_AGGREGATE_LEN: I64 = 1048576 // 1M elements per aggregate
-const MAX_LINE_LEN: I64 = 1048576 // 1 MiB max RESP header/simple line
-const DEFAULT_READ_CHUNK: I64 = 16384
-
-/// Formats an `F64` according to RESP3 double rules (`inf`, `-inf`, `nan`, or decimal).
-pub fun FormatRespDouble(v: F64) -> String {
-	if v != v {
-		return "nan"
-	}
-	if v - v != 0.0 {
-		if v > 0.0 {
-			return "inf"
-		}
-		return "-inf"
-	}
-	v.ToString()
-}
-
-/// Parses a RESP3 double token (supporting `inf`, `+inf`, `-inf`, `nan`, and decimal/scientific notation).
-pub fun ParseRespDouble(s: String) -> ?F64 {
-	if s.Len() == 0 {
-		return .None
-	}
-	let low = s.ToAsciiLower()
-	if low == "inf" || low == "+inf" {
-		let zero: F64 = 0.0
-		return .Some(1.0 / zero)
-	}
-	if low == "-inf" {
-		let zero: F64 = 0.0
-		return .Some(-1.0 / zero)
-	}
-	if low == "nan" || low == "+nan" || low == "-nan" {
-		let zero: F64 = 0.0
-		return .Some(zero / zero)
-	}
-	// Reject leading/trailing whitespace so protocol frames stay strict.
-	if s.ByteAt(0).IsAsciiSpace() || s.ByteAt(s.Len() - 1).IsAsciiSpace() {
-		return .None
-	}
-	F64.Parse(s)
-}
-
-fun IsValidBigNumber(s: String) -> Bool {
-	if s.Len() == 0 {
-		return false
-	}
-	var i = 0
-	let first = s.ByteAt(0)
-	if first == b'-' || first == b'+' {
-		i = 1
-	}
-	if i >= s.Len() {
-		return false
-	}
-	for i < s.Len() {
-		if !s.ByteAt(i).IsAsciiDigit() {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
-	/// `@NoGC` 64-bit SWAR scan finding the first `\r` or `\n` in `p[start..end]`.
-	/// Returns `end` if neither byte occurs.
-	@NoGC
-	@Inline
-	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
-	unsafe fun FindCrOrLfPtr(p: *U8, start: I64, end: I64) -> I64 {
-		unsafe {
-			var i = start
-			let limit = end - 8
-			for i <= limit {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				let xc = w ^ 0x0D0D0D0D0D0D0D0Du64
-				let mc = xc - 0x0101010101010101u64 & ~xc & 0x8080808080808080u64
-				let xl = w ^ 0x0A0A0A0A0A0A0A0Au64
-				let ml = xl - 0x0101010101010101u64 & ~xl & 0x8080808080808080u64
-				let m = mc | ml
-				if m != 0u64 {
-					return i + (bits.TrailingZeros64(m) >> 3)
-				}
-				i += 8
-			}
-			for i < end {
-				let b = *(p + i)
-				if b == b'\r' || b == b'\n' {
-					return i
-				}
-				i += 1
-			}
-			end
-		}
-	}
-}
-
-@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
-	@NoGC
-	@Inline
-	// SAFETY: Caller guarantees `p[start..end]` is valid and pinned.
-	unsafe fun FindCrOrLfPtr(p: *U8, start: I64, end: I64) -> I64 {
-		unsafe {
-			var i = start
-			for i < end {
-				let b = *(p + i)
-				if b == b'\r' || b == b'\n' {
-					return i
-				}
-				i += 1
-			}
-			end
-		}
-	}
-}
-
-/// `@NoGC` hybrid scan finding the first `\r` or `\n` in `s[start..end]`.
-/// Checks short spans (`< 16` bytes) without GC pinning, then uses 64-bit SWAR for longer lines.
-@NoGC
-fun FindCrOrLfSlice(s: Slice[U8], start: I64, end: I64) -> I64 {
-	var i = start
-	if end - i < 16 {
-		for i < end {
-			let b = s[i]
-			if b == b'\r' || b == b'\n' {
-				return i
-			}
-			i += 1
-		}
-		return end
-	}
-	// Check first 8 bytes directly so short RESP headers (`+OK\r\n`, `$12\r\n`) pay zero pin cost.
-	let fastEnd = i + 8
-	for i < fastEnd {
-		let b = s[i]
-		if b == b'\r' || b == b'\n' {
-			return i
-		}
-		i += 1
-	}
-	fixed (s) {
-		// SAFETY: `start <= i <= end <= s.Len()` while `s` is pinned.
-		unsafe {
-			FindCrOrLfPtr(s.AsPtr(), i, end)
-		}
-	}
-}
-
-/// `@NoGC` single-pass strict base-10 signed `I64` line parser (`<int>\r\n`).
-/// Returns `status`: `1` = parsed (`val`, `nextPos`), `0` = incomplete, `-1` = malformed.
-struct FastI64Line {
-	status: I64
-	value: I64
-	nextPos: I64
-}
-
-@NoGC
-fun ParseStrictI64LineFast(s: Slice[U8], start: I64, total: I64) -> FastI64Line {
-	if start >= total {
-		return FastI64Line{ status: 0; value: 0; nextPos: start }
-	}
-	var i = start
-	var neg = false
-	if s[i] == b'-' {
-		neg = true
-		i += 1
-		if i >= total {
-			return FastI64Line{ status: 0; value: 0; nextPos: start }
-		}
-	}
-	let first = s[i]
-	if first >= b'1' && first <= b'9' {
-		var acc: I64 = (first - b'0') as I64
-		i += 1
-		for i < total {
-			let b = s[i]
-			if b >= b'0' && b <= b'9' {
-				let d = (b - b'0') as I64
-				if acc > 922337203685477580 {
-					return FastI64Line{ status: -1; value: 0; nextPos: start }
-				}
-				if acc == 922337203685477580 {
-					if neg {
-						if d > 8 {
-							return FastI64Line{ status: -1; value: 0; nextPos: start }
-						}
-						if d == 8 {
-							if total - i >= 3 && s[i + 1] == b'\r' && s[i + 2] == b'\n' {
-								return FastI64Line{ status: 1; value: -9223372036854775807 - 1; nextPos: i + 3 }
-							}
-							if total - i < 3 {
-								if total - i == 1 || s[i + 1] == b'\r' {
-									return FastI64Line{ status: 0; value: 0; nextPos: start }
-								}
-							}
-							return FastI64Line{ status: -1; value: 0; nextPos: start }
-						}
-					} else if d > 7 {
-						return FastI64Line{ status: -1; value: 0; nextPos: start }
-					}
-				}
-				acc = acc * 10 + d
-				i += 1
-			} else if b == b'\r' {
-				if total - i < 2 {
-					return FastI64Line{ status: 0; value: 0; nextPos: start }
-				}
-				if s[i + 1] == b'\n' {
-					return FastI64Line{ status: 1; value: if neg { -acc } else { acc }; nextPos: i + 2 }
-				}
-				return FastI64Line{ status: -1; value: 0; nextPos: start }
-			} else {
-				return FastI64Line{ status: -1; value: 0; nextPos: start }
-			}
-		}
-		return FastI64Line{ status: 0; value: 0; nextPos: start }
-	}
-	if first == b'0' && !neg {
-		i += 1
-		if i >= total {
-			return FastI64Line{ status: 0; value: 0; nextPos: start }
-		}
-		if s[i] == b'\r' {
-			if total - i < 2 {
-				return FastI64Line{ status: 0; value: 0; nextPos: start }
-			}
-			if s[i + 1] == b'\n' {
-				return FastI64Line{ status: 1; value: 0; nextPos: i + 2 }
-			}
-		}
-	}
-	FastI64Line{ status: -1; value: 0; nextPos: start }
-}
-
-fun HasCrOrLf(s: String) -> Bool {
-	let raw = s.Bytes()
-	let n = raw.Len()
-	FindCrOrLfSlice(raw, 0, n) < n
-}
-
-/// Appends base-10 ASCII digits of non-negative `n` directly to `out` with zero allocations.
-fun AppendNonNegI64Bytes(out: List[U8], n: I64) {
-	if n < 10 {
-		out.Push((b'0' as I64 + n) as U8)
-		return
-	}
-	var digits: Array[U8, 20] = [
-		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-		0u8, 0u8,
-	]
-	var v = n
-	var k: I64 = 0
-	for v > 0 {
-		digits[k] = (b'0' as I64 + v % 10) as U8
-		v /= 10
-		k += 1
-	}
-	out.Reserve(k)
-	for k > 0 {
-		k -= 1
-		out.Push(digits[k])
-	}
-}
-
-/// Appends one RESP command (array of bulk strings) directly into `out` without clearing.
-pub fun AppendCommandBytes(out: List[U8], args: Slice[String]) {
-	let n = args.Len()
-	var total = 3 + DecimalLenNonNeg(n)
-	var i: I64 = 0
-	for i < n {
-		let alen = args[i].Len()
-		total += 5 + DecimalLenNonNeg(alen) + alen
-		i += 1
-	}
-	out.Reserve(total)
-	out.Push(b'*')
-	AppendNonNegI64Bytes(out, n)
-	out.Push(b'\r')
-	out.Push(b'\n')
-	i = 0
-	for i < n {
-		let arg = args[i]
-		let ab = arg.Bytes()
-		out.Push(b'$')
-		AppendNonNegI64Bytes(out, ab.Len())
-		out.Push(b'\r')
-		out.Push(b'\n')
-		if ab.Len() > 0 {
-			out.AppendSlice(ab)
-		}
-		out.Push(b'\r')
-		out.Push(b'\n')
-		i += 1
-	}
-}
-
-/// Encodes a Redis command directly into caller-provided `out` (clears `out` first).
-/// Achieves `0 B/op`, `0 allocs/op` once `out` has sufficient capacity.
-pub fun EncodeCommandInto(out: List[U8], args: Slice[String]) {
-	out.Clear()
-	AppendCommandBytes(out, args)
-}
-
-/// Encodes a batch of pipelined commands directly into caller-provided `out` (clears `out` first).
-/// Achieves `0 B/op`, `0 allocs/op` once `out` has sufficient capacity.
-pub fun EncodePipelineInto(out: List[U8], cmds: Slice[Command]) {
-	out.Clear()
-	var total: I64 = 0
-	var i: I64 = 0
-	for i < cmds.Len() {
-		total += EstimateCommandWireLen(cmds[i].args)
-		i += 1
-	}
-	out.Reserve(total)
-	i = 0
-	for i < cmds.Len() {
-		AppendCommandBytes(out, cmds[i].args.AsSlice())
-		i += 1
-	}
-}
-
-@Inline
-fun DecimalLenNonNeg(n: I64) -> I64 {
-	if n < 10 {
-		return 1
-	}
-	if n < 100 {
-		return 2
-	}
-	if n < 1000 {
-		return 3
-	}
-	if n < 10000 {
-		return 4
-	}
-	if n < 100000 {
-		return 5
-	}
-	if n < 1000000 {
-		return 6
-	}
-	if n < 10000000 {
-		return 7
-	}
-	if n < 100000000 {
-		return 8
-	}
-	if n < 1000000000 {
-		return 9
-	}
-	20
-}
-
-fun EstimateCommandWireLen(args: List[String]) -> I64 {
-	let n = args.Len()
-	var total = 3 + DecimalLenNonNeg(n)
-	var i: I64 = 0
-	for i < n {
-		let alen = args[i].Len()
-		total += 5 + DecimalLenNonNeg(alen) + alen
-		i += 1
-	}
-	total
-}
-
-fun AppendCommandTo(sb: StringBuilder, args: List[String]) {
-	let n = args.Len()
-	sb.AppendByte(b'*')
-	sb.AppendI64(n)
-	sb.Append("\r\n")
-	var i: I64 = 0
-	for i < n {
-		let arg = args[i]
-		sb.AppendByte(b'$')
-		sb.AppendI64(arg.Len())
-		sb.Append("\r\n")
-		sb.Append(arg)
-		sb.Append("\r\n")
-		i += 1
-	}
-}
-
-fun EstimateRespWireLen(val: ^Value, depth: I64) -> I64 {
-	if depth > 8 {
-		return 32
-	}
-	match *val {
-		.SimpleString(s) => s.Len() + 3
-		.SimpleError(s) => s.Len() + 3
-		.Integer(_) => 12
-		.BulkString(s) => 5 + DecimalLenNonNeg(s.Len()) + s.Len()
-		.BulkError(s) => 5 + DecimalLenNonNeg(s.Len()) + s.Len()
-		.Null => 5
-		.Boolean(_) => 4
-		.Double(_) => 24
-		.BigNumber(s) => s.Len() + 3
-		.VerbatimString{ encoding: enc; data: d } => 6 + DecimalLenNonNeg(enc.Len() + 1 + d.Len()) + enc.Len() + d.Len()
-		.Array(items) => {
-			var total = 3 + DecimalLenNonNeg(items.Len())
-			var i: I64 = 0
-			for i < items.Len() {
-				total += EstimateRespWireLen(items[i], depth + 1)
-				i += 1
-			}
-			total
-		}
-		.Set(items) => {
-			var total = 3 + DecimalLenNonNeg(items.Len())
-			var i: I64 = 0
-			for i < items.Len() {
-				total += EstimateRespWireLen(items[i], depth + 1)
-				i += 1
-			}
-			total
-		}
-		.Push(items) => {
-			var total = 3 + DecimalLenNonNeg(items.Len())
-			var i: I64 = 0
-			for i < items.Len() {
-				total += EstimateRespWireLen(items[i], depth + 1)
-				i += 1
-			}
-			total
-		}
-		.Map(entries) => {
-			var total = 3 + DecimalLenNonNeg(entries.Len())
-			var i: I64 = 0
-			for i < entries.Len() {
-				total += EstimateRespWireLen(entries[i].key, depth + 1) + EstimateRespWireLen(entries[i].value, depth + 1)
-				i += 1
-			}
-			total
-		}
-		.Attribute(entries) => {
-			var total = 3 + DecimalLenNonNeg(entries.Len())
-			var i: I64 = 0
-			for i < entries.Len() {
-				total += EstimateRespWireLen(entries[i].key, depth + 1) + EstimateRespWireLen(entries[i].value, depth + 1)
-				i += 1
-			}
-			total
-		}
-	}
-}
-
-fun ParseStrictI64Range(buf: List[U8], start: I64, end: I64) -> ?I64 {
-	if start < 0 || end <= start || end > buf.Len() {
-		return .None
-	}
-	var i = start
-	var neg = false
-	let s = buf.AsSlice()
-	// SAFETY: `0 <= start <= i < end <= s.Len()` checked above.
-	fixed (s) {
-		unsafe {
-			let p = s.AsPtr()
-			if *(p + i) == b'-' {
-				neg = true
-				i += 1
-			}
-			if i >= end {
-				return .None
-			}
-			let first = *(p + i)
-			if first < b'0' || first > b'9' {
-				return .None
-			}
-			if first == b'0' {
-				if neg || i + 1 != end {
-					return .None
-				}
-				return .Some(0)
-			}
-			var acc: I64 = 0
-			for i < end {
-				let b = *(p + i)
-				if b < b'0' || b > b'9' {
-					return .None
-				}
-				let d = (b - b'0') as I64
-				if acc > 922337203685477580 {
-					return .None
-				}
-				if acc == 922337203685477580 {
-					if neg {
-						if d > 8 {
-							return .None
-						}
-						if d == 8 {
-							if i + 1 != end {
-								return .None
-							}
-							return .Some(-9223372036854775807 - 1)
-						}
-					} else if d > 7 {
-						return .None
-					}
-				}
-				acc = acc * 10 + d
-				i += 1
-			}
-			if neg {
-				return .Some(-acc)
-			}
-			return .Some(acc)
-		}
-	}
-}
-
-/// Encodes a RESP2/RESP3 `Value` into its wire-format byte string.
-///
-/// Returns an empty string if `val` cannot be encoded (for example a `SimpleString`
-/// containing CR/LF). Use `TryEncode` / `EncodeWithProtocol` to receive the error.
-pub fun Encode(val: ^Value) -> String {
-	match EncodeWithProtocol(val, 3) {
-		.Ok(s) => s
-		.Err(_) => ""
-	}
-}
-
-/// Encodes `val` as RESP3, returning an error for values that violate the RESP wire format.
-pub fun TryEncode(val: ^Value) -> String ! RedisError {
-	EncodeWithProtocol(val, 3)
-}
-
-/// Encodes `val` using the requested RESP protocol version (`2` or `3`).
-///
-/// In RESP2 mode, `.Null` is encoded as the RESP2 null bulk string (`$-1\r\n`) and
-/// RESP3-only value types are rejected with `InvalidArgument`.
-pub fun EncodeWithProtocol(val: ^Value, protocol: I64) -> String ! RedisError {
-	if protocol != 2 && protocol != 3 {
-		return .Err(RedisError.InvalidArgument("unsupported RESP protocol version: " + protocol.ToString()))
-	}
-	let sb = StringBuilder.WithCapacity(EstimateRespWireLen(val, 0))
-	try EncodeToProtocol(val, protocol, sb)
-	.Ok(sb.Build())
-}
-
-/// Appends the wire-format encoding of `val` into `sb`.
-
-fun EncodeToProtocol(val: ^Value, protocol: I64, sb: StringBuilder) -> Unit ! RedisError {
-	match *val {
-		.SimpleString(s) => {
-			if HasCrOrLf(s) {
-				return .Err(RedisError.InvalidArgument("SimpleString must not contain CR or LF"))
-			}
-			sb.AppendByte(b'+')
-			sb.Append(s)
-			sb.Append("\r\n")
-		}
-		.SimpleError(s) => {
-			if HasCrOrLf(s) {
-				return .Err(RedisError.InvalidArgument("SimpleError must not contain CR or LF"))
-			}
-			sb.AppendByte(b'-')
-			sb.Append(s)
-			sb.Append("\r\n")
-		}
-		.Integer(n) => {
-			sb.AppendByte(b':')
-			sb.AppendI64(n)
-			sb.Append("\r\n")
-		}
-		.BulkString(s) => {
-			sb.AppendByte(b'$')
-			sb.AppendI64(s.Len())
-			sb.Append("\r\n")
-			sb.Append(s)
-			sb.Append("\r\n")
-		}
-		.Array(items) => {
-			sb.AppendByte(b'*')
-			sb.AppendI64(items.Len())
-			sb.Append("\r\n")
-			var i = 0
-			for i < items.Len() {
-				try EncodeToProtocol(items[i], protocol, sb)
-				i += 1
-			}
-		}
-		.Null => {
-			if protocol == 2 {
-				sb.Append("$-1\r\n")
-			} else {
-				sb.Append("_\r\n")
-			}
-		}
-		.Boolean(b) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Boolean is not valid in RESP2"))
-			}
-			if b {
-				sb.Append("#t\r\n")
-			} else {
-				sb.Append("#f\r\n")
-			}
-		}
-		.Double(f) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Double is not valid in RESP2"))
-			}
-			sb.AppendByte(b',')
-			sb.Append(FormatRespDouble(f))
-			sb.Append("\r\n")
-		}
-		.BigNumber(s) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("BigNumber is not valid in RESP2"))
-			}
-			if !IsValidBigNumber(s) {
-				return .Err(RedisError.InvalidArgument("BigNumber must be a signed base-10 integer"))
-			}
-			sb.AppendByte(b'(')
-			sb.Append(s)
-			sb.Append("\r\n")
-		}
-		.BulkError(s) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("BulkError is not valid in RESP2"))
-			}
-			sb.AppendByte(b'!')
-			sb.AppendI64(s.Len())
-			sb.Append("\r\n")
-			sb.Append(s)
-			sb.Append("\r\n")
-		}
-		.VerbatimString{ encoding: enc; data: d } => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("VerbatimString is not valid in RESP2"))
-			}
-			if enc.Len() != 3 {
-				return .Err(RedisError.InvalidArgument("VerbatimString encoding must be exactly 3 bytes"))
-			}
-			if HasCrOrLf(enc) || enc.Contains(":") {
-				return .Err(RedisError.InvalidArgument("VerbatimString encoding must not contain CR, LF, or ':'"))
-			}
-			let totalLen = enc.Len() + 1 + d.Len()
-			sb.AppendByte(b'=')
-			sb.AppendI64(totalLen)
-			sb.Append("\r\n")
-			sb.Append(enc)
-			sb.AppendByte(b':')
-			sb.Append(d)
-			sb.Append("\r\n")
-		}
-		.Map(entries) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Map is not valid in RESP2"))
-			}
-			sb.AppendByte(b'%')
-			sb.AppendI64(entries.Len())
-			sb.Append("\r\n")
-			var i = 0
-			for i < entries.Len() {
-				try EncodeToProtocol(entries[i].key, protocol, sb)
-				try EncodeToProtocol(entries[i].value, protocol, sb)
-				i += 1
-			}
-		}
-		.Set(items) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Set is not valid in RESP2"))
-			}
-			sb.AppendByte(b'~')
-			sb.AppendI64(items.Len())
-			sb.Append("\r\n")
-			var i = 0
-			for i < items.Len() {
-				try EncodeToProtocol(items[i], protocol, sb)
-				i += 1
-			}
-		}
-		.Push(items) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Push is not valid in RESP2"))
-			}
-			sb.AppendByte(b'>')
-			sb.AppendI64(items.Len())
-			sb.Append("\r\n")
-			var i = 0
-			for i < items.Len() {
-				try EncodeToProtocol(items[i], protocol, sb)
-				i += 1
-			}
-		}
-		.Attribute(entries) => {
-			if protocol == 2 {
-				return .Err(RedisError.InvalidArgument("Attribute is not valid in RESP2"))
-			}
-			sb.AppendByte(b'|')
-			sb.AppendI64(entries.Len())
-			sb.Append("\r\n")
-			var i = 0
-			for i < entries.Len() {
-				try EncodeToProtocol(entries[i].key, protocol, sb)
-				try EncodeToProtocol(entries[i].value, protocol, sb)
-				i += 1
-			}
-		}
-	}
-	.Ok(.())
-}
-
-/// Encodes a Redis command (array of bulk strings) in RESP wire format.
-pub fun EncodeCommand(args: List[String]) -> String {
-	let sb = StringBuilder.WithCapacity(EstimateCommandWireLen(args))
-	AppendCommandTo(sb, args)
-	sb.Build()
-}
-
-/// Fluent Redis command builder for constructing and encoding RESP commands.
-pub struct Command {
-	pub args: List[String]
-}
-
-def Command {
-	/// Creates a new `Command` starting with command `name`.
-	pub fun New(name: String) -> Command {
-		let list: List[String] = [name]
-		Command{ args: list }
-	}
-
-	/// Creates a `Command` from an existing argument list.
-
-	pub fun FromArgs(args: List[String]) -> Command {
-		let copy: List[String] = []
-		var i = 0
-		for i < args.Len() {
-			copy.Push(args[i])
-			i += 1
-		}
-		Command{ args: copy }
-	}
-
-	/// Appends a string argument and returns `self` for chaining.
-
-	pub fun Arg(self, val: String) -> Command {
-		self.args.Push(val)
-		self
-	}
-
-	/// Appends an `I64` argument formatted as base-10 text.
-
-	pub fun ArgI64(self, val: I64) -> Command {
-		self.args.Push(val.ToString())
-		self
-	}
-
-	/// Appends an `F64` argument formatted as text.
-
-	pub fun ArgF64(self, val: F64) -> Command {
-		self.args.Push(FormatRespDouble(val))
-		self
-	}
-
-	/// Appends a `Bool` argument (`"1"` or `"0"`).
-
-	pub fun ArgBool(self, val: Bool) -> Command {
-		self.args.Push(if val { "1" } else { "0" })
-		self
-	}
-
-	/// Appends all strings from `vals`.
-
-	pub fun Args(self, vals: List[String]) -> Command {
-		var i = 0
-		for i < vals.Len() {
-			self.args.Push(vals[i])
-			i += 1
-		}
-		self
-	}
-
-	/// Returns the number of command tokens (including the command name).
-
-	pub fun Len(self) -> I64 {
-		self.args.Len()
-	}
-
-	/// Encodes this command into RESP wire format.
-
-	pub fun Encode(self) -> String {
-		EncodeCommand(self.args)
-	}
-
-	/// Encodes this command directly into caller-provided `out` (`0 allocs` once sized).
-	pub fun EncodeInto(self, out: List[U8]) {
-		EncodeCommandInto(out, self.args.AsSlice())
-	}
-}
 
 /// Streaming buffered RESP2/RESP3 decoder.
 ///
@@ -816,35 +19,35 @@ def Decoder {
 	}
 
 	/// Creates a new `Decoder` with a custom maximum nesting depth (`>= 1`).
-
 	pub fun WithMaxDepth(maxDepth: I64) -> Decoder {
 		let limit = if maxDepth < 1 { 1 } else { maxDepth }
 		Decoder{ buf: []; pos: 0; maxDepth: limit }
 	}
 
 	/// Returns the number of unread bytes currently buffered.
-
 	pub fun Buffered(self) -> I64 {
 		self.buf.Len() - self.pos
 	}
 
 	/// Discards all buffered bytes and resets the read cursor.
-
 	pub fun Clear(var self) {
 		self.buf.Clear()
 		self.pos = 0
 	}
 
 	/// Appends raw bytes from `data` into the decoder buffer.
-
 	pub fun Feed(var self, data: Slice[U8]) {
 		self.buf.AppendSlice(data)
 	}
 
 	/// Appends all bytes of `s` into the decoder buffer.
-
 	pub fun FeedString(var self, s: String) {
 		self.buf.AppendSlice(s.Bytes())
+	}
+
+	/// Appends all bytes from `data` into the decoder buffer.
+	pub fun FeedBytes(var self, data: List[U8]) {
+		self.buf.AppendAll(data)
 	}
 
 	/// Reads up to `max` bytes from `r` and appends them directly into the
@@ -855,35 +58,27 @@ def Decoder {
 	/// `RedisError.Io`.
 	pub fun ReadMore[R](var self, var r: R, max: I64) -> I64 ! RedisError where R: io.Reader {
 		if max < 0 {
-			return .Err(RedisError.InvalidArgument("negative read limit"))
+			return .Err(CodecInvalidArgErr("negative read limit"))
 		}
 		if max == 0 {
 			return .Ok(0)
 		}
 		for true {
 			let before = self.buf.Len()
-			match r.Read(self.buf, max) {
-				.Ok(n) => {
-					if n < 0 || n > max || self.buf.Len() < before {
-						return .Err(RedisError.Io("reader returned invalid byte count"))
-					}
-					return .Ok(n)
+			let res = r.Read(self.buf, max)
+			if let .Err(e) = res {
+				if e.kind == .Interrupted {
+					continue
 				}
-				.Err(e) => {
-					if e.kind == .Interrupted {
-						continue
-					}
-					return .Err(RedisError.Io(e.ToString()))
-				}
+				return .Err(CodecIoErr(e.ToString()))
 			}
+			let n = res.Ok() ?? -1
+			if n < 0 || n > max || self.buf.Len() < before {
+				return .Err(CodecIoErr("reader returned invalid byte count"))
+			}
+			return .Ok(n)
 		}
 		.Ok(0)
-	}
-
-	/// Appends all bytes from `data` into the decoder buffer.
-
-	pub fun FeedBytes(var self, data: List[U8]) {
-		self.buf.AppendAll(data)
 	}
 
 	/// Attempts to decode the next complete RESP value from the buffer.
@@ -891,63 +86,41 @@ def Decoder {
 	/// - Returns `.Ok(.Some(v))` when a full frame is decoded and consumes its bytes.
 	/// - Returns `.Ok(.None)` when more bytes are required; unread bytes are preserved intact.
 	/// - Returns `.Err(e)` if the buffered frame violates the RESP2/RESP3 specification.
-
 	pub fun DecodeNext(var self) -> ?^Value ! RedisError {
 		if self.pos >= self.buf.Len() {
 			return .Ok(.None)
 		}
-		let startPos = self.pos
-		match self.ParseValue(0) {
-			.Ok(opt) => {
-				match opt {
-					.Some(val) => {
-						self.MaybeCompact()
-						.Ok(.Some(val))
-					}
-					.None => {
-						self.pos = startPos
-						.Ok(.None)
-					}
+		var cur = RespSliceCursor{ data: self.buf.AsSlice(); pos: self.pos; maxDepth: self.maxDepth }
+		match cur.ParseValue(0) {
+			.Ok(opt) => match opt {
+				.Some(val) => {
+					self.pos = cur.pos
+					self.MaybeCompact()
+					.Ok(.Some(val))
 				}
+				.None => .Ok(.None)
 			}
-			.Err(e) => {
-				self.pos = startPos
-				.Err(e)
-			}
+			.Err(e) => .Err(e)
 		}
 	}
 
 	/// Reads from `r` into the internal buffer until a complete RESP value is decoded.
 	///
 	/// Preserves any trailing pipelined bytes in the buffer for subsequent calls.
-
 	pub fun DecodeFromReader[R](var self, var r: R) -> ^Value ! RedisError where R: io.Reader {
 		for true {
 			if let .Some(v) = try self.DecodeNext() {
 				return .Ok(v)
 			}
-			let before = self.buf.Len()
-			match r.Read(self.buf, DEFAULT_READ_CHUNK) {
-				.Ok(n) => {
-					if n == 0 {
-						if self.Buffered() == 0 {
-							return .Err(RedisError.Incomplete("unexpected EOF while waiting for RESP frame"))
-						}
-						return .Err(RedisError.Incomplete("unexpected EOF inside incomplete RESP frame"))
-					}
-					if n < 0 || self.buf.Len() < before {
-						return .Err(RedisError.Io("reader returned invalid byte count"))
-					}
+			let n = try self.ReadMore[R](var r, DEFAULT_READ_CHUNK)
+			if n == 0 {
+				if self.Buffered() == 0 {
+					return .Err(CodecIncompleteErr("unexpected EOF while waiting for RESP frame"))
 				}
-				.Err(e) => {
-					if e.kind == .Interrupted {
-						continue
-					}
-					return .Err(RedisError.Io(e.ToString()))
-				}
+				return .Err(CodecIncompleteErr("unexpected EOF inside incomplete RESP frame"))
 			}
 		}
-		.Err(RedisError.Incomplete("unexpected EOF"))
+		.Err(CodecIncompleteErr("unexpected EOF"))
 	}
 
 	fun MaybeCompact(var self) {
@@ -961,7 +134,7 @@ def Decoder {
 			let rem = total - self.pos
 			let pos = self.pos
 			fixed (self.buf) {
-				// SAFETY: `pos > 0` and `rem == total - pos > 0`, so `i < pos + i < total <= cap`;
+				// SAFETY: `pos > 0` and `rem == total - pos > 0`, so `0 <= i < pos + i < total <= cap`;
 				// forward copy safely shifts unread bytes down to index 0 without allocation.
 				unsafe {
 					let p = self.buf.AsPtr()
@@ -977,6 +150,153 @@ def Decoder {
 		}
 	}
 
+	fun TryConsumePong(var self) -> Bool {
+		let pos = self.pos
+		if self.buf.Len() - pos < 7 {
+			return false
+		}
+		let s = self.buf.AsSlice()
+		if s[pos] == b'+' && s[pos + 1] == b'P' && s[pos + 2] == b'O' && s[pos + 3] == b'N' &&
+				s[pos + 4] == b'G' && s[pos + 5] == b'\r' && s[pos + 6] == b'\n' {
+			self.pos = pos + 7
+			self.MaybeCompact()
+			return true
+		}
+		false
+	}
+
+	fun DecodeBulkReplyInto(var self, startPos: I64, dst: List[U8]) -> ?Bool ! RedisError {
+		let data = self.buf.AsSlice()
+		let total = data.Len()
+		let fast = ParseStrictI64LineFast(data, startPos + 1, total)
+		var payloadStart = fast.nextPos
+		let n = if fast.status == 1 {
+			fast.value
+		} else if fast.status == 0 {
+			return .Ok(.None)
+		} else {
+			var cur = RespSliceCursor{ data: data; pos: startPos + 1; maxDepth: self.maxDepth }
+			let parsed = match try cur.ReadStrictI64LineSlow("invalid bulk length: ") {
+				.Some(v) => v
+				.None => return .Ok(.None)
+			}
+			payloadStart = cur.pos
+			parsed
+		}
+		if n == -1 {
+			dst.Clear()
+			self.pos = payloadStart
+			self.MaybeCompact()
+			return .Ok(.Some(false))
+		}
+		if n < 0 || n > MAX_BULK_LEN {
+			return .Err(CodecProtoErrI64("bulk length out of range: ", n))
+		}
+		let avail = total - payloadStart
+		if avail < 2 || avail - 2 < n {
+			return .Ok(.None)
+		}
+		let payloadEnd = payloadStart + n
+		if data[payloadEnd] != b'\r' || data[payloadEnd + 1] != b'\n' {
+			return .Err(CodecProtoErr("missing CRLF terminator after bulk payload"))
+		}
+		dst.Clear()
+		if n > 0 {
+			dst.Reserve(n)
+			dst.AppendSlice(data[payloadStart..payloadEnd])
+		}
+		self.pos = payloadEnd + 2
+		self.MaybeCompact()
+		.Ok(.Some(true))
+	}
+
+	fun DecodeSimpleReplyInto(var self, startPos: I64, dst: List[U8]) -> ?Bool ! RedisError {
+		let data = self.buf.AsSlice()
+		let total = data.Len()
+		let start = startPos + 1
+		if start >= total {
+			return .Ok(.None)
+		}
+		let maxAllowed = if total - start > MAX_LINE_LEN + 1 {
+			start + MAX_LINE_LEN + 1
+		} else {
+			total
+		}
+		let idx = FindCrOrLfSlice(data, start, maxAllowed)
+		if idx >= maxAllowed {
+			if maxAllowed - start > MAX_LINE_LEN {
+				return .Err(CodecProtoErr("RESP line exceeds maximum length"))
+			}
+			return .Ok(.None)
+		}
+		if data[idx] != b'\r' {
+			return .Err(CodecProtoErr("unexpected bare LF without CR in RESP line"))
+		}
+		if idx - start > MAX_LINE_LEN {
+			return .Err(CodecProtoErr("RESP line exceeds maximum length"))
+		}
+		if total - idx < 2 {
+			return .Ok(.None)
+		}
+		if data[idx + 1] != b'\n' {
+			return .Err(CodecProtoErr("expected LF after CR in RESP line"))
+		}
+		dst.Clear()
+		let n = idx - start
+		if n > 0 {
+			dst.Reserve(n)
+			dst.AppendSlice(data[start..idx])
+		}
+		self.pos = idx + 2
+		self.MaybeCompact()
+		.Ok(.Some(true))
+	}
+
+	fun DecodeNullReplyInto(var self, startPos: I64, dst: List[U8]) -> ?Bool ! RedisError {
+		let data = self.buf.AsSlice()
+		var cur = RespSliceCursor{ data: data; pos: startPos + 1; maxDepth: self.maxDepth }
+		let r = match try cur.ReadLineRange() {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if r.1 != r.0 {
+			return .Err(CodecProtoErrDetail("invalid RESP3 null payload: ", String.FromBytes(data[r.0..r.1])))
+		}
+		dst.Clear()
+		self.pos = cur.pos
+		self.MaybeCompact()
+		.Ok(.Some(false))
+	}
+
+	@Cold
+	fun DecodeErrorReplyInto(var self, startPos: I64, isBulk: Bool) -> ?Bool ! RedisError {
+		let data = self.buf.AsSlice()
+		var cur = RespSliceCursor{ data: data; pos: startPos + 1; maxDepth: self.maxDepth }
+		if !isBulk {
+			let line = match try cur.ReadLine() {
+				.Some(s) => s
+				.None => return .Ok(.None)
+			}
+			self.pos = cur.pos
+			self.MaybeCompact()
+			return .Err(RedisError.FromServerMessage(line))
+		}
+		let n = match try cur.ReadStrictI64Line("invalid bulk length: ") {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if n < 0 || n > MAX_BULK_LEN {
+			return .Err(CodecProtoErrI64("bulk length out of range: ", n))
+		}
+		let msg = match try cur.ReadExactCrlf(n) {
+			.Some(s) => s
+			.None => return .Ok(.None)
+		}
+		self.pos = cur.pos
+		self.MaybeCompact()
+		.Err(RedisError.FromServerMessage(msg))
+	}
+
 	/// Decodes a bulk string, simple string, or null reply directly into caller-provided `dst`
 	/// without allocating a boxed `Value` or intermediate `String` (`0 B/op`, `0 allocs/op` once
 	/// `dst` has capacity).
@@ -987,445 +307,18 @@ def Decoder {
 	/// - `.Err(.Server)`: `-ERR` or `!ERR` server error reply (consumed from buffer).
 	/// - `.Err(.TypeMismatch)`: valid RESP frame that is not a string, error, or null (cursor preserved).
 	pub fun DecodeReplyInto(var self, dst: List[U8]) -> ?Bool ! RedisError {
-		let total = self.buf.Len()
 		let startPos = self.pos
-		if startPos >= total {
+		if startPos >= self.buf.Len() {
 			return .Ok(.None)
 		}
-		let prefix = self.buf[startPos]
-		if prefix == b'$' {
-			self.pos = startPos + 1
-			let n = match try self.ReadStrictI64Line("invalid bulk length: ") {
-				.Some(v) => v
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			if n == -1 {
-				dst.Clear()
-				self.MaybeCompact()
-				return .Ok(.Some(false))
-			}
-			if n < 0 || n > MAX_BULK_LEN {
-				self.pos = startPos
-				return .Err(RedisError.Protocol("bulk length out of range: " + n.ToString()))
-			}
-			let avail = self.buf.Len() - self.pos
-			if avail < 2 || avail - 2 < n {
-				self.pos = startPos
-				return .Ok(.None)
-			}
-			let payloadStart = self.pos
-			let payloadEnd = payloadStart + n
-			if self.buf[payloadEnd] != b'\r' || self.buf[payloadEnd + 1] != b'\n' {
-				self.pos = startPos
-				return .Err(RedisError.Protocol("missing CRLF terminator after bulk payload"))
-			}
-			dst.Clear()
-			if n > 0 {
-				dst.Reserve(n)
-				dst.AppendSlice(self.buf.AsSlice()[payloadStart..payloadEnd])
-			}
-			self.pos = payloadEnd + 2
-			self.MaybeCompact()
-			return .Ok(.Some(true))
+		match self.buf[startPos] {
+			b'$' => self.DecodeBulkReplyInto(startPos, dst)
+			b'+' => self.DecodeSimpleReplyInto(startPos, dst)
+			b'_' => self.DecodeNullReplyInto(startPos, dst)
+			b'-' => self.DecodeErrorReplyInto(startPos, false)
+			b'!' => self.DecodeErrorReplyInto(startPos, true)
+			_ => .Err(CodecTypeMismatchErr("expected bulk string, simple string, or null reply"))
 		}
-		if prefix == b'+' {
-			self.pos = startPos + 1
-			let r = match try self.ReadLineRange() {
-				.Some(v) => v
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			dst.Clear()
-			let n = r.1 - r.0
-			if n > 0 {
-				dst.Reserve(n)
-				dst.AppendSlice(self.buf.AsSlice()[r.0..r.1])
-			}
-			self.MaybeCompact()
-			return .Ok(.Some(true))
-		}
-		if prefix == b'_' {
-			self.pos = startPos + 1
-			let r = match try self.ReadLineRange() {
-				.Some(v) => v
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			if r.1 != r.0 {
-				self.pos = startPos
-				return .Err(RedisError.Protocol("invalid RESP3 null payload: " + self.BytesToStr(r.0, r.1)))
-			}
-			dst.Clear()
-			self.MaybeCompact()
-			return .Ok(.Some(false))
-		}
-		if prefix == b'-' {
-			self.pos = startPos + 1
-			let line = match try self.ReadLine() {
-				.Some(s) => s
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			self.MaybeCompact()
-			return .Err(RedisError.FromServerMessage(line))
-		}
-		if prefix == b'!' {
-			self.pos = startPos + 1
-			let n = match try self.ReadStrictI64Line("invalid bulk length: ") {
-				.Some(v) => v
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			if n < 0 || n > MAX_BULK_LEN {
-				self.pos = startPos
-				return .Err(RedisError.Protocol("bulk length out of range: " + n.ToString()))
-			}
-			let msg = match try self.ReadExactCrlf(n) {
-				.Some(s) => s
-				.None => {
-					self.pos = startPos
-					return .Ok(.None)
-				}
-			}
-			self.MaybeCompact()
-			return .Err(RedisError.FromServerMessage(msg))
-		}
-		.Err(RedisError.TypeMismatch("expected bulk string, simple string, or null reply"))
-	}
-
-	fun BytesToStr(self, start: I64, end: I64) -> String {
-		String.FromBytes(self.buf[start..end])
-	}
-
-	/// Finds the `[start, end)` byte range of a `\r\n`-terminated line (excluding `\r\n`)
-	/// without allocating a `String`. Uses scalar fast-path for short lines and `@NoGC` 64-bit
-	/// SWAR for longer lines. Returns `.Ok(.None)` if incomplete, or `.Err` on bare `\r`/`\n`
-	/// or line exceeding `MAX_LINE_LEN`.
-
-	fun ReadLineRange(var self) -> ?struct(I64, I64) ! RedisError {
-		let total = self.buf.Len()
-		let start = self.pos
-		if start >= total {
-			return .Ok(.None)
-		}
-		let maxAllowed = if total - start > MAX_LINE_LEN + 1 {
-			start + MAX_LINE_LEN + 1
-		} else {
-			total
-		}
-		let s = self.buf.AsSlice()
-		let idx = FindCrOrLfSlice(s, start, maxAllowed)
-		if idx < maxAllowed {
-			let b = s[idx]
-			if b == b'\r' {
-				if idx - start > MAX_LINE_LEN {
-					return .Err(RedisError.Protocol("RESP line exceeds maximum length"))
-				}
-				if total - idx < 2 {
-					return .Ok(.None)
-				}
-				if s[idx + 1] != b'\n' {
-					return .Err(RedisError.Protocol("expected LF after CR in RESP line"))
-				}
-				self.pos = idx + 2
-				return .Ok(.Some(.(start, idx)))
-			}
-			return .Err(RedisError.Protocol("unexpected bare LF without CR in RESP line"))
-		}
-		if maxAllowed - start > MAX_LINE_LEN {
-			return .Err(RedisError.Protocol("RESP line exceeds maximum length"))
-		}
-		.Ok(.None)
-	}
-
-	/// Single-pass `@NoGC` strict base-10 signed integer line parser (`<int>\r\n`) directly from `self.buf`.
-	/// Falls back to `ReadLineRange` on malformed input to preserve exact error/incomplete diagnostics.
-	fun ReadStrictI64Line(var self, errLabel: String) -> ?I64 ! RedisError {
-		let total = self.buf.Len()
-		let start = self.pos
-		if start >= total {
-			return .Ok(.None)
-		}
-		let fast = ParseStrictI64LineFast(self.buf.AsSlice(), start, total)
-		if fast.status == 1 {
-			self.pos = fast.nextPos
-			return .Ok(.Some(fast.value))
-		}
-		if fast.status == 0 {
-			return .Ok(.None)
-		}
-		// Slow/error path: use ReadLineRange to distinguish incomplete vs bare CR/LF vs invalid int.
-		let r = match try self.ReadLineRange() {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		match ParseStrictI64Range(self.buf, r.0, r.1) {
-			.Some(v) => .Ok(.Some(v))
-			.None => .Err(RedisError.Protocol(errLabel + self.BytesToStr(r.0, r.1)))
-		}
-	}
-
-	/// Reads a `\r\n`-terminated line (without `\r\n`).
-	/// Returns `.Ok(.None)` if incomplete, or `.Err` if a bare `\r` or `\n` is encountered.
-
-	fun ReadLine(var self) -> ?String ! RedisError {
-		let r = match try self.ReadLineRange() {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if r.1 == r.0 {
-			return .Ok(.Some(""))
-		}
-		.Ok(.Some(self.BytesToStr(r.0, r.1)))
-	}
-
-	/// Reads exactly `n` raw payload bytes followed by `\r\n`.
-
-	fun ReadExactCrlf(var self, n: I64) -> ?String ! RedisError {
-		let avail = self.buf.Len() - self.pos
-		if avail < 2 || avail - 2 < n {
-			return .Ok(.None)
-		}
-		let start = self.pos
-		let end = start + n
-		if self.buf[end] != b'\r' || self.buf[end + 1] != b'\n' {
-			return .Err(RedisError.Protocol("missing CRLF terminator after bulk payload"))
-		}
-		let data = if n == 0 {
-			""
-		} else {
-			self.BytesToStr(start, end)
-		}
-		self.pos = end + 2
-		.Ok(.Some(data))
-	}
-
-	fun ParseValue(var self, depth: I64) -> ?^Value ! RedisError {
-		if depth > self.maxDepth {
-			return .Err(RedisError.Protocol("maximum RESP nesting depth exceeded"))
-		}
-		if self.pos >= self.buf.Len() {
-			return .Ok(.None)
-		}
-		let prefix = self.buf[self.pos]
-		self.pos += 1
-
-		if prefix == b'+' {
-			let line = match try self.ReadLine() {
-				.Some(s) => s
-				.None => return .Ok(.None)
-			}
-			return .Ok(.Some(box Value.SimpleString(line)))
-		}
-		if prefix == b'-' {
-			let line = match try self.ReadLine() {
-				.Some(s) => s
-				.None => return .Ok(.None)
-			}
-			return .Ok(.Some(box Value.SimpleError(line)))
-		}
-		if prefix == b':' {
-			let n = match try self.ReadStrictI64Line("invalid RESP integer: ") {
-				.Some(v) => v
-				.None => return .Ok(.None)
-			}
-			return .Ok(.Some(box Value.Integer(n)))
-		}
-		if prefix == b'$' {
-			return self.ParseBulk(false)
-		}
-		if prefix == b'!' {
-			return self.ParseBulk(true)
-		}
-		if prefix == b'=' {
-			return self.ParseVerbatim()
-		}
-		if prefix == b'*' {
-			return self.ParseSeq(depth, 0)
-		}
-		if prefix == b'~' {
-			return self.ParseSeq(depth, 1)
-		}
-		if prefix == b'>' {
-			return self.ParseSeq(depth, 2)
-		}
-		if prefix == b'%' {
-			return self.ParseMap(depth, false)
-		}
-		if prefix == b'|' {
-			return self.ParseMap(depth, true)
-		}
-		if prefix == b'_' {
-			let r = match try self.ReadLineRange() {
-				.Some(v) => v
-				.None => return .Ok(.None)
-			}
-			if r.1 != r.0 {
-				return .Err(RedisError.Protocol("invalid RESP3 null payload: " + self.BytesToStr(r.0, r.1)))
-			}
-			return .Ok(.Some(box Value.Null))
-		}
-		if prefix == b'#' {
-			let r = match try self.ReadLineRange() {
-				.Some(v) => v
-				.None => return .Ok(.None)
-			}
-			if r.1 - r.0 == 1 {
-				let ch = self.buf[r.0]
-				if ch == b't' {
-					return .Ok(.Some(box Value.Boolean(true)))
-				}
-				if ch == b'f' {
-					return .Ok(.Some(box Value.Boolean(false)))
-				}
-			}
-			return .Err(RedisError.Protocol("invalid RESP3 boolean: " + self.BytesToStr(r.0, r.1)))
-		}
-		if prefix == b',' {
-			let line = match try self.ReadLine() {
-				.Some(s) => s
-				.None => return .Ok(.None)
-			}
-			let f = match ParseRespDouble(line) {
-				.Some(v) => v
-				.None => return .Err(RedisError.Protocol("invalid RESP3 double: " + line))
-			}
-			return .Ok(.Some(box Value.Double(f)))
-		}
-		if prefix == b'(' {
-			let line = match try self.ReadLine() {
-				.Some(s) => s
-				.None => return .Ok(.None)
-			}
-			if !IsValidBigNumber(line) {
-				return .Err(RedisError.Protocol("invalid RESP3 big number: " + line))
-			}
-			return .Ok(.Some(box Value.BigNumber(line)))
-		}
-
-		.Err(RedisError.Protocol("unknown RESP type prefix byte: " + prefix.ToString()))
-	}
-
-	fun ParseBulk(var self, isError: Bool) -> ?^Value ! RedisError {
-		let n = match try self.ReadStrictI64Line("invalid bulk length: ") {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if n == -1 && !isError {
-			return .Ok(.Some(box Value.Null))
-		}
-		if n < 0 || n > MAX_BULK_LEN {
-			return .Err(RedisError.Protocol("bulk length out of range: " + n.ToString()))
-		}
-		let data = match try self.ReadExactCrlf(n) {
-			.Some(s) => s
-			.None => return .Ok(.None)
-		}
-		if isError {
-			return .Ok(.Some(box Value.BulkError(data)))
-		}
-		.Ok(.Some(box Value.BulkString(data)))
-	}
-
-	fun ParseVerbatim(var self) -> ?^Value ! RedisError {
-		let n = match try self.ReadStrictI64Line("invalid verbatim string length: ") {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if n < 4 || n > MAX_BULK_LEN {
-			return .Err(RedisError.Protocol("verbatim string length out of range: " + n.ToString()))
-		}
-		let raw = match try self.ReadExactCrlf(n) {
-			.Some(s) => s
-			.None => return .Ok(.None)
-		}
-		if raw.ByteAt(3) != b':' {
-			return .Err(RedisError.Protocol("verbatim string missing ':' after 3-byte encoding"))
-		}
-		let enc = raw.Slice(0, 3)
-		let body = raw.Slice(4, raw.Len())
-		.Ok(.Some(box Value.VerbatimString{ encoding: enc; data: body }))
-	}
-
-	/// `kind`: 0 = Array (`*`), 1 = Set (`~`), 2 = Push (`>`).
-
-	fun ParseSeq(var self, depth: I64, kind: I64) -> ?^Value ! RedisError {
-		let count = match try self.ReadStrictI64Line("invalid aggregate length: ") {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if count == -1 && kind == 0 {
-			return .Ok(.Some(box Value.Null))
-		}
-		if count < 0 || count > MAX_AGGREGATE_LEN {
-			return .Err(RedisError.Protocol("aggregate length out of range: " + count.ToString()))
-		}
-		let maxByBytes = (self.buf.Len() - self.pos) / 3
-		var cap = if count < 4096 { count } else { 4096 }
-		if maxByBytes < cap {
-			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
-		}
-		let items: List[^Value] = List[^Value].WithCapacity(cap)
-		var i = 0
-		for i < count {
-			let elem = match try self.ParseValue(depth + 1) {
-				.Some(v) => v
-				.None => return .Ok(.None)
-			}
-			items.Push(elem)
-			i += 1
-		}
-		if kind == 1 {
-			return .Ok(.Some(box Value.Set(items)))
-		}
-		if kind == 2 {
-			return .Ok(.Some(box Value.Push(items)))
-		}
-		.Ok(.Some(box Value.Array(items)))
-	}
-
-	fun ParseMap(var self, depth: I64, isAttribute: Bool) -> ?^Value ! RedisError {
-		let pairs = match try self.ReadStrictI64Line("invalid map length: ") {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if pairs < 0 || pairs > MAX_AGGREGATE_LEN {
-			return .Err(RedisError.Protocol("map length out of range: " + pairs.ToString()))
-		}
-		let maxByBytes = (self.buf.Len() - self.pos) / 6
-		var cap = if pairs < 4096 { pairs } else { 4096 }
-		if maxByBytes < cap {
-			cap = if maxByBytes > 0 { maxByBytes } else { 0 }
-		}
-		let entries: List[MapEntry] = List[MapEntry].WithCapacity(cap)
-		var i = 0
-		for i < pairs {
-			let k = match try self.ParseValue(depth + 1) {
-				.Some(v) => v
-				.None => return .Ok(.None)
-			}
-			let v = match try self.ParseValue(depth + 1) {
-				.Some(val) => val
-				.None => return .Ok(.None)
-			}
-			entries.Push(MapEntry{ key: k; value: v })
-			i += 1
-		}
-		if isAttribute {
-			return .Ok(.Some(box Value.Attribute(entries)))
-		}
-		.Ok(.Some(box Value.Map(entries)))
 	}
 }
 
@@ -1433,21 +326,14 @@ def Decoder {
 ///
 /// Returns `.Err(RedisError.Incomplete)` if `raw` does not contain a complete frame.
 pub fun Decode(raw: String) -> ^Value ! RedisError {
-	var dec = Decoder.New()
-	dec.FeedString(raw)
-	match try dec.DecodeNext() {
-		.Some(v) => .Ok(v)
-		.None => .Err(RedisError.Incomplete("incomplete RESP frame"))
-	}
+	DecodeBytes(raw.Bytes())
 }
 
 /// Decodes a single complete RESP2/RESP3 value from a byte slice.
 pub fun DecodeBytes(data: Slice[U8]) -> ^Value ! RedisError {
-	var dec = Decoder.New()
-	dec.Feed(data)
-	match try dec.DecodeNext() {
-		.Some(v) => .Ok(v)
-		.None => .Err(RedisError.Incomplete("incomplete RESP frame"))
+	match try TryDecodeRespSlice(data, DEFAULT_MAX_DEPTH) {
+		.Some(pair) => .Ok(pair.0)
+		.None => .Err(CodecIncompleteErr("incomplete RESP frame"))
 	}
 }
 
@@ -1455,13 +341,13 @@ pub fun DecodeBytes(data: Slice[U8]) -> ^Value ! RedisError {
 ///
 /// Returns `.Err(RedisError.Incomplete)` if trailing incomplete bytes remain.
 pub fun DecodeAll(raw: String) -> List[^Value] ! RedisError {
-	var dec = Decoder.New()
-	dec.FeedString(raw)
+	let data = raw.Bytes()
+	var cur = RespSliceCursor{ data: data; pos: 0; maxDepth: DEFAULT_MAX_DEPTH }
 	let out: List[^Value] = []
-	for dec.Buffered() > 0 {
-		match try dec.DecodeNext() {
+	for cur.pos < data.Len() {
+		match try cur.ParseValue(0) {
 			.Some(v) => out.Push(v)
-			.None => return .Err(RedisError.Incomplete("trailing incomplete RESP frame"))
+			.None => return .Err(CodecIncompleteErr("trailing incomplete RESP frame"))
 		}
 	}
 	.Ok(out)

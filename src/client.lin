@@ -1,188 +1,26 @@
-//! Pure-Lin Redis TCP client built on `std.net` with buffered RESP2/RESP3 execution
-//! and high-level command wrappers.
+//! Pure-Lin Redis TCP/TLS client core: connection lifecycle, buffered RESP framing,
+//! and low-level command execution.
 
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
-import std.strings
-import std.time
-import tls
 
-pub struct Options {
-	pub host: String
-	pub port: I64
-	pub username: String
-	pub password: String
-	pub db: I64
-	pub protocol: I64
-	pub readTimeoutMs: I64
-	pub writeTimeoutMs: I64
-	pub tlsEnabled: Bool = false
-	pub rootCaPem: String = ""
-	pub serverName: String = ""
-}
-
-def Options {
-	/// Connection configuration options for `Client.ConnectWithOptions`.
-	/// Defaults: `127.0.0.1:6379`, empty auth, DB `0`, RESP `2`, no timeouts.
-
-	/// Returns default connection options (`127.0.0.1:6379`, RESP2, DB 0, no timeouts).
-	pub fun Default() -> Options {
-		Options{
-			host: "127.0.0.1"
-			port: 6379
-			username: ""
-			password: ""
-			db: 0
-			protocol: 2
-			readTimeoutMs: 0
-			writeTimeoutMs: 0
-			tlsEnabled: false
-			rootCaPem: ""
-			serverName: ""
-		}
-	}
-}
-
-pub struct SetOptions {
-	pub ex: ?I64
-	pub px: ?I64
-	pub nx: Bool
-	pub xx: Bool
-	pub keepTtl: Bool
-}
-
-def SetOptions {
-	/// Optional modifiers for `Client.SetWithOptions` (`EX`, `PX`, `NX`, `XX`, `KEEPTTL`).
-
-	/// Returns empty `SET` options.
-	pub fun Default() -> SetOptions {
-		SetOptions{
-			ex: .None
-			px: .None
-			nx: false
-			xx: false
-			keepTtl: false
-		}
-	}
-
-	/// Returns `SetOptions` with an `EX <seconds>` TTL.
-
-	pub fun WithEx(seconds: I64) -> SetOptions {
-		SetOptions{
-			ex: .Some(seconds)
-			px: .None
-			nx: false
-			xx: false
-			keepTtl: false
-		}
-	}
-
-	/// Returns `SetOptions` with a `PX <millis>` TTL.
-
-	pub fun WithPx(millis: I64) -> SetOptions {
-		SetOptions{
-			ex: .None
-			px: .Some(millis)
-			nx: false
-			xx: false
-			keepTtl: false
-		}
-	}
-}
-
-const CLIENT_WRITE_BUF_INIT: I64 = 1024
-const CLIENT_WRITE_BUF_MAX_RETAIN: I64 = 65536
-const PIPELINE_VECTORED_ARG_THRESHOLD: I64 = 512
-
+/// A Redis TCP/TLS client supporting RESP2 and RESP3 over `Transport`.
+///
+/// Uses an internal streaming `Decoder` to buffer incoming TCP reads across
+/// commands and pipelines. Call `Close()` (or `defer { client.Close() }`) when done.
 pub struct Client {
 	transport: Transport
 	decoder: Decoder
 	writeBuf: List[U8] = []
+	pipeSegStart: List[I64] = []
+	pipeSegEnd: List[I64] = []
 	closed: Bool
 	healthy: Bool
 	protocol: I64
 }
 
-fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! RedisError {
-	let addrs = match net.Resolve(opts.host) {
-		.Ok(list) => list
-		.Err(e) => return .Err(RedisError.Io("resolve host failed: " + e.ToString()))
-	}
-	if addrs.Len() == 0 {
-		return .Err(RedisError.Io("resolve host failed: no addresses returned"))
-	}
-	let connectTimeoutMs = if opts.readTimeoutMs > 0 {
-		opts.readTimeoutMs
-	} else {
-		30000
-	}
-	let connectOpts = net.ConnectConfig{
-		timeout: time.Duration.FromMillis(connectTimeoutMs)
-		noDelay: true
-		keepAlive: false
-	}
-	var lastErr = ""
-	for ip in addrs {
-		let addr = net.SocketAddr.New(ip, opts.port as U16)
-		match net.TcpStream.ConnectWith(addr, connectOpts) {
-			.Ok(s) => {
-				var tcp = s
-				if opts.readTimeoutMs > 0 {
-					tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
-				}
-				if opts.writeTimeoutMs > 0 {
-					tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
-				}
-				return .Ok(tcp)
-			}
-			.Err(e) => {
-				lastErr = e.ToString()
-			}
-		}
-	}
-	.Err(RedisError.Io("connect failed: " + lastErr))
-}
-
-fun DialTransport(opts: Options) -> Transport ! RedisError {
-	var tcp = try ConnectPlainTcp(opts)
-	if !opts.tlsEnabled {
-		return .Ok(Transport.Plain(tcp))
-	}
-	// TLS is explicitly requested: any handshake/verification failure must reject
-	// the connection instead of silently downgrading to plaintext.
-	var tlsConfig = tls.TlsClientConfig.Default()
-	tlsConfig.readTimeoutMs = opts.readTimeoutMs
-	tlsConfig.writeTimeoutMs = opts.writeTimeoutMs
-	if opts.rootCaPem.Len() > 0 {
-		match tlsConfig.AddRootCaPem(opts.rootCaPem) {
-			.Ok(_) => {}
-			.Err(e) => {
-				tcp.Close()
-				return .Err(RedisError.InvalidArgument("invalid root CA PEM: " + e))
-			}
-		}
-	}
-	let verifyName = if opts.serverName.Len() > 0 {
-		opts.serverName
-	} else {
-		opts.host
-	}
-	match tls.TlsClient.Handshake(tcp, verifyName, tlsConfig) {
-		.Ok(stream) => .Ok(Transport.Tls(stream))
-		.Err(e) => {
-			tcp.Close()
-			.Err(RedisError.Io("tls handshake failed: " + e))
-		}
-	}
-}
-
 def Client {
-	/// A Redis TCP/TLS client supporting RESP2 and RESP3 over `Transport`.
-	///
-	/// Uses an internal streaming `Decoder` to buffer incoming TCP reads across
-	/// commands and pipelines. Call `Close()` (or `defer { client.Close() }`) when done.
-
 	/// Connects to a Redis server at `host:port` using RESP2 defaults.
 	pub fun Connect(host: String, port: I64) -> Client ! RedisError {
 		var opts = Options.Default()
@@ -191,93 +29,67 @@ def Client {
 		Client.ConnectWithOptions(opts)
 	}
 
-	/// Connects to a Redis server using full `Options` (timeouts, HELLO/AUTH, SELECT).
-
-	pub fun ConnectWithOptions(opts: Options) -> Client ! RedisError {
-		if opts.port <= 0 || opts.port > 65535 {
-			return .Err(RedisError.InvalidArgument("invalid port: " + opts.port.ToString()))
-		}
-		if opts.protocol != 2 && opts.protocol != 3 {
-			return .Err(RedisError.InvalidArgument("unsupported RESP protocol version: " + opts.protocol.ToString()))
-		}
-		if opts.db < 0 {
-			return .Err(RedisError.InvalidArgument("database index must be non-negative"))
-		}
-		let transport = match DialTransport(opts) {
-			.Ok(t) => t
-			.Err(e) => return .Err(e)
-		}
-		var client = Client{
-			transport: transport
-			decoder: Decoder.New()
-			writeBuf: List[U8].WithCapacity(CLIENT_WRITE_BUF_INIT)
-			closed: false
-			healthy: true
-			protocol: 2
-		}
-
-		// Handshake: RESP3 HELLO or RESP2 AUTH.
+	fun NegotiateHandshake(var self, opts: Options) -> Unit ! RedisError {
 		if opts.protocol == 3 {
-			let helloRes = if opts.password.Len() > 0 {
+			if opts.password.Len() > 0 {
 				let user = if opts.username.Len() > 0 {
 					opts.username
 				} else {
 					"default"
 				}
-				client.HelloAuth(3, user, opts.password)
+				_ = try self.HelloAuth(3, user, opts.password)
 			} else {
-				client.Hello(3)
+				_ = try self.Hello(3)
 			}
-			match helloRes {
-				.Ok(_) => {
-					client.protocol = 3
-				}
-				.Err(e) => {
-					client.Close()
-					return .Err(e)
-				}
-			}
+			self.protocol = 3
 		} else if opts.password.Len() > 0 {
-			let authRes = if opts.username.Len() > 0 {
-				client.AuthUser(opts.username, opts.password)
+			if opts.username.Len() > 0 {
+				try self.AuthUser(opts.username, opts.password)
 			} else {
-				client.Auth(opts.password)
-			}
-			match authRes {
-				.Ok(_) => {}
-				.Err(e) => {
-					client.Close()
-					return .Err(e)
-				}
+				try self.Auth(opts.password)
 			}
 		}
-
 		if opts.db > 0 {
-			match client.Select(opts.db) {
-				.Ok(_) => {}
-				.Err(e) => {
-					client.Close()
-					return .Err(e)
-				}
+			try self.Select(opts.db)
+		}
+		.Ok(.())
+	}
+
+	/// Connects to a Redis server using full `Options` (timeouts, HELLO/AUTH, SELECT).
+	pub fun ConnectWithOptions(opts: Options) -> Client ! RedisError {
+		if opts.port <= 0 || opts.port > 65535 {
+			return .Err(CodecInvalidArgErr("invalid port: " + opts.port.ToString()))
+		}
+		if opts.protocol != 2 && opts.protocol != 3 {
+			return .Err(CodecInvalidArgErr("unsupported RESP protocol version: " + opts.protocol.ToString()))
+		}
+		if opts.db < 0 {
+			return .Err(CodecInvalidArgErr("database index must be non-negative"))
+		}
+		let transport = try DialTransport(opts)
+		var client = Client.FromTransport(transport)
+		match client.NegotiateHandshake(opts) {
+			.Ok(_) => .Ok(client)
+			.Err(e) => {
+				client.Close()
+				.Err(e)
 			}
 		}
-
-		.Ok(client)
 	}
 
 	/// Wraps an already-connected plaintext `std.net.TcpStream` in a `Client`.
-
 	pub fun FromStream(stream: net.TcpStream) -> Client {
 		Client.FromTransport(Transport.Plain(stream))
 	}
 
 	/// Wraps an already-established `Transport` (plaintext or TLS 1.3) in a `Client`.
-
 	pub fun FromTransport(transport: Transport) -> Client {
 		Client{
 			transport: transport
 			decoder: Decoder.New()
 			writeBuf: List[U8].WithCapacity(CLIENT_WRITE_BUF_INIT)
+			pipeSegStart: []
+			pipeSegEnd: []
 			closed: false
 			healthy: true
 			protocol: 2
@@ -285,46 +97,40 @@ def Client {
 	}
 
 	/// Returns `true` if `Close()` has been called on this client.
-
 	pub fun IsClosed(self) -> Bool {
 		self.closed
 	}
 
 	/// Returns `true` if the connection is open and has not suffered an I/O or framing error.
-
 	pub fun IsHealthy(self) -> Bool {
 		!self.closed && self.healthy
 	}
 
 	/// Returns the negotiated RESP protocol version (`2` or `3`).
-
 	pub fun Protocol(self) -> I64 {
 		self.protocol
 	}
 
 	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
-
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		self.transport.SetReadTimeoutMs(ms)
 	}
 
 	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
-
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
 		self.transport.SetWriteTimeoutMs(ms)
 	}
 
 	/// Sends raw encoded bytes over the underlying transport, looping on partial writes.
-
 	fun SendSlice(var self, payload: Slice[U8]) -> Unit ! RedisError {
 		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
+			return .Err(CodecClosedErr("connection is closed"))
 		}
 		match self.transport.WriteAll(payload) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.healthy = false
-				.Err(RedisError.Io(e.ToString()))
+				.Err(CodecIoErr(e.ToString()))
 			}
 		}
 	}
@@ -339,13 +145,41 @@ def Client {
 
 	fun SendVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! RedisError {
 		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
+			return .Err(CodecClosedErr("connection is closed"))
 		}
 		match self.transport.WriteVectored(bufs) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.healthy = false
-				.Err(RedisError.Io(e.ToString()))
+				.Err(CodecIoErr(e.ToString()))
+			}
+		}
+	}
+
+	fun FillReadBuffer(var self) -> Unit ! RedisError {
+		match self.decoder.ReadMore[Transport](var self.transport, DEFAULT_READ_CHUNK) {
+			.Ok(n) => {
+				if n == 0 {
+					self.healthy = false
+					return .Err(CodecIncompleteErr("connection closed by peer (EOF)"))
+				}
+				.Ok(.())
+			}
+			.Err(e) => {
+				self.healthy = false
+				.Err(e)
+			}
+		}
+	}
+
+	fun TryDecodeReplyFromBuf(var self, dst: List[U8]) -> ?Bool ! RedisError {
+		match self.decoder.DecodeReplyInto(dst) {
+			.Ok(opt) => .Ok(opt)
+			.Err(e) => {
+				if e.kind != .Server && e.kind != .TypeMismatch {
+					self.healthy = false
+				}
+				.Err(e)
 			}
 		}
 	}
@@ -358,7 +192,7 @@ def Client {
 	/// or `.Err(RedisError.Server)` on server error replies.
 	pub fun ReadReplyInto(var self, dst: List[U8]) -> Bool ! RedisError {
 		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
+			return .Err(CodecClosedErr("connection is closed"))
 		}
 		for true {
 			if self.decoder.Buffered() > 0 {
@@ -367,66 +201,39 @@ def Client {
 					_ = try self.ReadRawValue()
 					continue
 				}
-				match self.decoder.DecodeReplyInto(dst) {
-					.Ok(opt) => {
-						if let .Some(hasVal) = opt {
-							return .Ok(hasVal)
-						}
-					}
-					.Err(e) => {
-						if e.kind != .Server && e.kind != .TypeMismatch {
-							self.healthy = false
-						}
-						return .Err(e)
-					}
+				if let .Some(hasVal) = try self.TryDecodeReplyFromBuf(dst) {
+					return .Ok(hasVal)
 				}
 			}
-			match self.decoder.ReadMore[Transport](var self.transport, DEFAULT_READ_CHUNK) {
-				.Ok(n) => {
-					if n == 0 {
-						self.healthy = false
-						return .Err(RedisError.Incomplete("connection closed by peer (EOF)"))
-					}
-				}
-				.Err(e) => {
-					self.healthy = false
-					return .Err(e)
-				}
-			}
+			try self.FillReadBuffer()
 		}
 		self.healthy = false
-		.Err(RedisError.Incomplete("unexpected EOF"))
+		.Err(CodecIncompleteErr("unexpected EOF"))
 	}
 
 	/// Reads the next RESP value from the buffered TCP stream.
 	///
 	/// Automatically skips leading RESP3 `.Attribute` metadata frames and unsolicited
 	/// `.Push` frames before the command reply. Use `ReadRawValue` to observe every frame.
-
 	pub fun ReadValue(var self) -> ^Value ! RedisError {
 		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
+			return .Err(CodecClosedErr("connection is closed"))
 		}
 		for true {
 			let val = try self.ReadRawValue()
 			match *val {
-				.Attribute(_) => {
-					continue
-				}
-				.Push(_) => {
-					continue
-				}
+				.Attribute(_) => continue
+				.Push(_) => continue
 				_ => return .Ok(val)
 			}
 		}
-		.Err(RedisError.Incomplete("unexpected EOF"))
+		.Err(CodecIncompleteErr("unexpected EOF"))
 	}
 
 	/// Reads the next raw RESP value from the buffered stream without filtering attributes.
-
 	pub fun ReadRawValue(var self) -> ^Value ! RedisError {
 		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
+			return .Err(CodecClosedErr("connection is closed"))
 		}
 		for true {
 			match self.decoder.DecodeNext() {
@@ -440,36 +247,13 @@ def Client {
 					return .Err(e)
 				}
 			}
-			match self.decoder.ReadMore[Transport](var self.transport, DEFAULT_READ_CHUNK) {
-				.Ok(n) => {
-					if n == 0 {
-						self.healthy = false
-						return .Err(RedisError.Incomplete("connection closed by peer (EOF)"))
-					}
-				}
-				.Err(e) => {
-					self.healthy = false
-					return .Err(e)
-				}
-			}
+			try self.FillReadBuffer()
 		}
 		self.healthy = false
-		.Err(RedisError.Incomplete("unexpected EOF"))
+		.Err(CodecIncompleteErr("unexpected EOF"))
 	}
 
-	/// Executes an arbitrary Redis command given as a list of string tokens.
-	///
-	/// Encodes directly into the client's reusable write buffer (zero encoding allocations)
-	/// and converts server error replies (`-ERR ...`, `!...`) into `.Err(RedisError{ kind: .Server })`.
-
-	pub fun Do(var self, args: List[String]) -> ^Value ! RedisError {
-		if args.Len() == 0 {
-			return .Err(RedisError.InvalidArgument("command argument list must not be empty"))
-		}
-		EncodeCommandInto(self.writeBuf, args.AsSlice())
-		let sendRes = self.SendSlice(self.writeBuf.AsSlice())
-		self.MaybeShrinkWriteBuf()
-		try sendRes
+	fun ReadCheckedReply(var self) -> ^Value ! RedisError {
 		let reply = try self.ReadValue()
 		if let .Some(err) = reply.IntoError() {
 			return .Err(err)
@@ -477,571 +261,61 @@ def Client {
 		.Ok(reply)
 	}
 
-	/// Executes a `Command` built with the fluent `Command` builder.
-
-	pub fun Exec(var self, cmd: Command) -> ^Value ! RedisError {
-		self.Do(cmd.args)
-	}
-
-	/// Sends a batch of commands and reads one reply per command into caller-provided `dst`.
-	///
-	/// Uses `WriteAllVectored` scatter-gather when any command argument is `>= 512` bytes
-	/// (avoiding copying large values into a scratch buffer) and single-buffer coalesced write
-	/// otherwise. Individual server error replies are preserved inside `dst`.
-	pub fun PipelineInto(var self, cmds: Slice[Command], dst: List[^Value]) -> Unit ! RedisError {
-		if self.closed {
-			return .Err(RedisError.Closed("connection is closed"))
-		}
-		dst.Clear()
-		let cmdCount = cmds.Len()
-		if cmdCount == 0 {
-			return .Ok(.())
-		}
-		var totalBytes: I64 = 0
-		var hasLargeArg = false
-		var largeCount: I64 = 0
-		var i: I64 = 0
-		for i < cmdCount {
-			let args = cmds[i].args
-			if args.Len() == 0 {
-				return .Err(RedisError.InvalidArgument("pipeline contains empty command"))
-			}
-			var k: I64 = 0
-			for k < args.Len() {
-				let alen = args[k].Len()
-				if alen >= PIPELINE_VECTORED_ARG_THRESHOLD {
-					hasLargeArg = true
-					largeCount += 1
-				}
-				k += 1
-			}
-			totalBytes += EstimateCommandWireLen(args)
-			i += 1
-		}
-		if hasLargeArg {
-			// Scatter-gather vectored write: encode small framing headers/args into `self.writeBuf`
-			// and reference large argument byte slices directly without copying them.
-			let hdr = self.writeBuf
-			hdr.Clear()
-			// Record header chunk spans `(start, end)` and external slice indices in parallel.
-			let segKinds = List[I64].WithCapacity(largeCount * 2 + 2)
-			let segStart = List[I64].WithCapacity(largeCount * 2 + 2)
-			let segEnd = List[I64].WithCapacity(largeCount * 2 + 2)
-			let extSlices = List[Slice[U8]].WithCapacity(largeCount)
-			var curHdrStart: I64 = 0
-			var ci: I64 = 0
-			for ci < cmdCount {
-				let args = cmds[ci].args
-				let an = args.Len()
-				hdr.Push(b'*')
-				AppendNonNegI64Bytes(hdr, an)
-				hdr.Push(b'\r')
-				hdr.Push(b'\n')
-				var ai: I64 = 0
-				for ai < an {
-					let arg = args[ai]
-					let ab = arg.Bytes()
-					hdr.Push(b'$')
-					AppendNonNegI64Bytes(hdr, ab.Len())
-					hdr.Push(b'\r')
-					hdr.Push(b'\n')
-					if ab.Len() >= PIPELINE_VECTORED_ARG_THRESHOLD {
-						if hdr.Len() > curHdrStart {
-							segKinds.Push(0)
-							segStart.Push(curHdrStart)
-							segEnd.Push(hdr.Len())
-						}
-						let extIdx = extSlices.Len()
-						extSlices.Push(ab)
-						segKinds.Push(1)
-						segStart.Push(extIdx)
-						segEnd.Push(0)
-						curHdrStart = hdr.Len()
-						hdr.Push(b'\r')
-						hdr.Push(b'\n')
-					} else {
-						if ab.Len() > 0 {
-							hdr.AppendSlice(ab)
-						}
-						hdr.Push(b'\r')
-						hdr.Push(b'\n')
-					}
-					ai += 1
-				}
-				ci += 1
-			}
-			if hdr.Len() > curHdrStart {
-				segKinds.Push(0)
-				segStart.Push(curHdrStart)
-				segEnd.Push(hdr.Len())
-			}
-			let hdrSlice = hdr.AsSlice()
-			let vecBufs = List[Slice[U8]].WithCapacity(segKinds.Len())
-			var si: I64 = 0
-			for si < segKinds.Len() {
-				if segKinds[si] == 0 {
-					vecBufs.Push(hdrSlice[segStart[si]..segEnd[si]])
-				} else {
-					vecBufs.Push(extSlices[segStart[si]])
-				}
-				si += 1
-			}
-			let sendRes = self.SendVectored(vecBufs.AsSlice())
-			self.MaybeShrinkWriteBuf()
-			try sendRes
-		} else {
-			self.writeBuf.Clear()
-			self.writeBuf.Reserve(totalBytes)
-			var j: I64 = 0
-			for j < cmdCount {
-				AppendCommandBytes(self.writeBuf, cmds[j].args.AsSlice())
-				j += 1
-			}
-			let sendRes = self.SendSlice(self.writeBuf.AsSlice())
-			self.MaybeShrinkWriteBuf()
-			try sendRes
-		}
-		dst.Reserve(cmdCount)
-		var r: I64 = 0
-		for r < cmdCount {
-			let val = try self.ReadValue()
-			dst.Push(val)
-			r += 1
-		}
-		.Ok(.())
-	}
-
-	/// Sends a batch of commands in a single coalesced or vectored write and reads one reply per command in order.
-	///
-	/// Individual server error replies are returned inside the result list as `Value.SimpleError`
-	/// or `Value.BulkError` so callers can inspect per-command outcomes without aborting the pipeline.
-
-	pub fun Pipeline(var self, cmds: List[Command]) -> List[^Value] ! RedisError {
-		let replies: List[^Value] = List[^Value].WithCapacity(cmds.Len())
-		try self.PipelineInto(cmds.AsSlice(), replies)
-		.Ok(replies)
-	}
-
-	// --- Session & Handshake Helpers ---
-
-	/// Authenticates using a legacy password (`AUTH <password>`).
-
-	pub fun Auth(var self, password: String) -> Unit ! RedisError {
-		let val = try self.Do(["AUTH", password])
-		ExpectOk(val)
-	}
-
-	/// Authenticates using an ACL username and password (`AUTH <username> <password>`).
-
-	pub fun AuthUser(var self, username: String, password: String) -> Unit ! RedisError {
-		let val = try self.Do(["AUTH", username, password])
-		ExpectOk(val)
-	}
-
-	/// Negotiates RESP protocol version `protoVer` (`2` or `3`) via `HELLO <protoVer>`.
-
-	pub fun Hello(var self, protoVer: I64) -> ^Value ! RedisError {
-		if protoVer != 2 && protoVer != 3 {
-			return .Err(RedisError.InvalidArgument("HELLO protocol version must be 2 or 3"))
-		}
-		let val = try self.Do(["HELLO", protoVer.ToString()])
-		self.protocol = protoVer
-		.Ok(val)
-	}
-
-	/// Negotiates RESP protocol version and authenticates in one round-trip (`HELLO <ver> AUTH <user> <pass>`).
-
-	pub fun HelloAuth(var self, protoVer: I64, username: String, password: String) -> ^Value ! RedisError {
-		if protoVer != 2 && protoVer != 3 {
-			return .Err(RedisError.InvalidArgument("HELLO protocol version must be 2 or 3"))
-		}
-		let val = try self.Do(["HELLO", protoVer.ToString(), "AUTH", username, password])
-		self.protocol = protoVer
-		.Ok(val)
-	}
-
-	/// Selects logical database `db` (`SELECT <db>`).
-
-	pub fun Select(var self, db: I64) -> Unit ! RedisError {
-		if db < 0 {
-			return .Err(RedisError.InvalidArgument("database index must be non-negative"))
-		}
-		let val = try self.Do(["SELECT", db.ToString()])
-		ExpectOk(val)
-	}
-
-	// --- Common Redis Command Wrappers ---
-
-	/// Sends `PING` and returns the server reply (typically `"PONG"`).
-
-	pub fun Ping(var self) -> String ! RedisError {
-		let val = try self.Do(["PING"])
-		ExpectString(val, "PING")
-	}
-
-	/// Sends `PING <msg>` and returns the echoed message.
-
-	pub fun PingMsg(var self, msg: String) -> String ! RedisError {
-		let val = try self.Do(["PING", msg])
-		ExpectString(val, "PING")
-	}
-
-	/// Executes `GET <key>`, returning `.None` when the key does not exist.
-
-	pub fun Get(var self, key: String) -> ?String ! RedisError {
-		let val = try self.Do(["GET", key])
-		ExpectOptionalString(val, "GET")
-	}
-
-	/// Executes `GET <key>` and writes the value bytes directly into caller-provided `dst`
-	/// (`0 B/op`, `0 allocs/op` once `dst` has sufficient capacity). Returns `false` when absent.
-	pub fun GetInto(var self, key: String, dst: List[U8]) -> Bool ! RedisError {
-		let wb = self.writeBuf
-		wb.Clear()
-		let kb = key.Bytes()
-		wb.Reserve(24 + kb.Len())
-		wb.AppendSlice(b"*2\r\n$3\r\nGET\r\n$")
-		AppendNonNegI64Bytes(wb, kb.Len())
-		wb.Push(b'\r')
-		wb.Push(b'\n')
-		if kb.Len() > 0 {
-			wb.AppendSlice(kb)
-		}
-		wb.Push(b'\r')
-		wb.Push(b'\n')
-		let sendRes = self.SendSlice(wb.AsSlice())
+	fun FlushWriteBufAndRead(var self) -> ^Value ! RedisError {
+		let sendRes = self.SendSlice(self.writeBuf.AsSlice())
 		self.MaybeShrinkWriteBuf()
 		try sendRes
-		self.ReadReplyInto(dst)
+		self.ReadCheckedReply()
 	}
 
-	/// Executes `SET <key> <value>` using reusable write buffer and zero-copy vectored I/O on large payloads.
-
-	pub fun Set(var self, key: String, value: String) -> Unit ! RedisError {
-		if value.Len() >= 256 {
-			let wb = self.writeBuf
-			wb.Clear()
-			let kb = key.Bytes()
-			wb.Reserve(36 + kb.Len())
-			wb.AppendSlice(b"*3\r\n$3\r\nSET\r\n$")
-			AppendNonNegI64Bytes(wb, kb.Len())
-			wb.Push(b'\r')
-			wb.Push(b'\n')
-			if kb.Len() > 0 {
-				wb.AppendSlice(kb)
-			}
-			wb.AppendSlice(b"\r\n$")
-			AppendNonNegI64Bytes(wb, value.Len())
-			wb.Push(b'\r')
-			wb.Push(b'\n')
-			let crlf: Array[U8, 2] = [b'\r', b'\n']
-			let bufs: Array[Slice[U8], 3] = [wb.AsSlice(), value.Bytes(), crlf.AsSlice()]
-			let sendRes = self.SendVectored(bufs[0..3])
-			self.MaybeShrinkWriteBuf()
-			try sendRes
-			let val = try self.ReadValue()
-			if let .Some(err) = val.IntoError() {
-				return .Err(err)
-			}
-			return ExpectOk(val)
-		}
-		let val = try self.Do(["SET", key, value])
-		ExpectOk(val)
+	fun Do2(var self, a0: String, a1: String) -> ^Value ! RedisError {
+		let wb = self.writeBuf
+		wb.Clear()
+		wb.Reserve(24 + a0.Len() + a1.Len())
+		wb.AppendSlice(b"*2\r\n")
+		AppendBulkArgBytes(wb, a0)
+		AppendBulkArgBytes(wb, a1)
+		self.FlushWriteBufAndRead()
 	}
 
-	/// Executes `SET <key> <value> EX <seconds>`.
-
-	pub fun SetEx(var self, key: String, value: String, seconds: I64) -> Unit ! RedisError {
-		if seconds <= 0 {
-			return .Err(RedisError.InvalidArgument("EX seconds must be positive"))
-		}
-		let val = try self.Do(["SET", key, value, "EX", seconds.ToString()])
-		ExpectOk(val)
+	fun Do3(var self, a0: String, a1: String, a2: String) -> ^Value ! RedisError {
+		let wb = self.writeBuf
+		wb.Clear()
+		wb.Reserve(36 + a0.Len() + a1.Len() + a2.Len())
+		wb.AppendSlice(b"*3\r\n")
+		AppendBulkArgBytes(wb, a0)
+		AppendBulkArgBytes(wb, a1)
+		AppendBulkArgBytes(wb, a2)
+		self.FlushWriteBufAndRead()
 	}
 
-	/// Executes `SET <key> <value> [EX|PX|KEEPTTL] [NX|XX]`.
+	fun Do4(var self, a0: String, a1: String, a2: String, a3: String) -> ^Value ! RedisError {
+		let wb = self.writeBuf
+		wb.Clear()
+		wb.Reserve(48 + a0.Len() + a1.Len() + a2.Len() + a3.Len())
+		wb.AppendSlice(b"*4\r\n")
+		AppendBulkArgBytes(wb, a0)
+		AppendBulkArgBytes(wb, a1)
+		AppendBulkArgBytes(wb, a2)
+		AppendBulkArgBytes(wb, a3)
+		self.FlushWriteBufAndRead()
+	}
+
+	/// Executes an arbitrary Redis command given as a list of string tokens.
 	///
-	/// Returns `true` if the key was set, or `false` if a condition (`NX`/`XX`) was not satisfied.
-
-	pub fun SetWithOptions(var self, key: String, value: String, opts: SetOptions) -> Bool ! RedisError {
-		if opts.nx && opts.xx {
-			return .Err(RedisError.InvalidArgument("SET options NX and XX are mutually exclusive"))
+	/// Encodes directly into the client's reusable write buffer (zero encoding allocations)
+	/// and converts server error replies (`-ERR ...`, `!...`) into `.Err(RedisError{ kind: .Server })`.
+	pub fun Do(var self, args: List[String]) -> ^Value ! RedisError {
+		if args.Len() == 0 {
+			return .Err(CodecInvalidArgErr("command argument list must not be empty"))
 		}
-		var ttlFlags = 0
-		if let .Some(_) = opts.ex {
-			ttlFlags += 1
-		}
-		if let .Some(_) = opts.px {
-			ttlFlags += 1
-		}
-		if opts.keepTtl {
-			ttlFlags += 1
-		}
-		if ttlFlags > 1 {
-			return .Err(RedisError.InvalidArgument("SET TTL options EX, PX, and KEEPTTL are mutually exclusive"))
-		}
-		var cmd = Command.New("SET").Arg(key).Arg(value)
-		if let .Some(sec) = opts.ex {
-			if sec <= 0 {
-				return .Err(RedisError.InvalidArgument("EX seconds must be positive"))
-			}
-			cmd = cmd.Arg("EX").ArgI64(sec)
-		} else if let .Some(ms) = opts.px {
-			if ms <= 0 {
-				return .Err(RedisError.InvalidArgument("PX milliseconds must be positive"))
-			}
-			cmd = cmd.Arg("PX").ArgI64(ms)
-		} else if opts.keepTtl {
-			cmd = cmd.Arg("KEEPTTL")
-		}
-		if opts.nx {
-			cmd = cmd.Arg("NX")
-		} else if opts.xx {
-			cmd = cmd.Arg("XX")
-		}
-		let val = try self.Exec(cmd)
-		if val.IsNull() {
-			return .Ok(false)
-		}
-		try ExpectOk(val)
-		.Ok(true)
+		EncodeCommandInto(self.writeBuf, args.AsSlice())
+		self.FlushWriteBufAndRead()
 	}
 
-	/// Executes `DEL <keys...>` and returns the number of keys removed.
-
-	pub fun Del(var self, keys: List[String]) -> I64 ! RedisError {
-		if keys.Len() == 0 {
-			return .Ok(0)
-		}
-		let cmd = Command.New("DEL").Args(keys)
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "DEL")
-	}
-
-	/// Executes `DEL <key>` and returns the number of keys removed (`0` or `1`).
-
-	pub fun DelKey(var self, key: String) -> I64 ! RedisError {
-		let val = try self.Do(["DEL", key])
-		ExpectInt(val, "DEL")
-	}
-
-	/// Executes `EXPIRE <key> <seconds>` and returns `true` if the timeout was set.
-
-	pub fun Expire(var self, key: String, seconds: I64) -> Bool ! RedisError {
-		let val = try self.Do(["EXPIRE", key, seconds.ToString()])
-		ExpectBool(val, "EXPIRE")
-	}
-
-	/// Executes `TTL <key>` and returns remaining seconds (`-1` no expire, `-2` missing).
-
-	pub fun Ttl(var self, key: String) -> I64 ! RedisError {
-		let val = try self.Do(["TTL", key])
-		ExpectInt(val, "TTL")
-	}
-
-	/// Executes `EXISTS <keys...>` and returns the count of existing keys.
-
-	pub fun Exists(var self, keys: List[String]) -> I64 ! RedisError {
-		if keys.Len() == 0 {
-			return .Ok(0)
-		}
-		let cmd = Command.New("EXISTS").Args(keys)
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "EXISTS")
-	}
-
-	/// Executes `EXISTS <key>` and returns `true` if the key exists.
-
-	pub fun ExistsKey(var self, key: String) -> Bool ! RedisError {
-		let n = try self.Exists([key])
-		.Ok(n > 0)
-	}
-
-	/// Executes `INCR <key>` and returns the incremented value.
-
-	pub fun Incr(var self, key: String) -> I64 ! RedisError {
-		let val = try self.Do(["INCR", key])
-		ExpectInt(val, "INCR")
-	}
-
-	/// Executes `INCRBY <key> <delta>` and returns the updated value.
-
-	pub fun IncrBy(var self, key: String, delta: I64) -> I64 ! RedisError {
-		let val = try self.Do(["INCRBY", key, delta.ToString()])
-		ExpectInt(val, "INCRBY")
-	}
-
-	/// Executes `DECR <key>` and returns the decremented value.
-
-	pub fun Decr(var self, key: String) -> I64 ! RedisError {
-		let val = try self.Do(["DECR", key])
-		ExpectInt(val, "DECR")
-	}
-
-	/// Executes `DECRBY <key> <delta>` and returns the updated value.
-
-	pub fun DecrBy(var self, key: String, delta: I64) -> I64 ! RedisError {
-		let val = try self.Do(["DECRBY", key, delta.ToString()])
-		ExpectInt(val, "DECRBY")
-	}
-
-	/// Executes `HSET <key> <field> <value>` and returns the number of new fields added.
-
-	pub fun HSet(var self, key: String, field: String, value: String) -> I64 ! RedisError {
-		let val = try self.Do(["HSET", key, field, value])
-		ExpectInt(val, "HSET")
-	}
-
-	/// Executes `HSET <key> <field1> <val1> ...` for all entries in `fields`.
-
-	pub fun HSetMany(var self, key: String, fields: Map[String, String]) -> I64 ! RedisError {
-		if fields.Len() == 0 {
-			return .Ok(0)
-		}
-		var cmd = Command.New("HSET").Arg(key)
-		for k, v in fields {
-			cmd = cmd.Arg(k).Arg(v)
-		}
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "HSET")
-	}
-
-	/// Executes `HGET <key> <field>`, returning `.None` if the key or field does not exist.
-
-	pub fun HGet(var self, key: String, field: String) -> ?String ! RedisError {
-		let val = try self.Do(["HGET", key, field])
-		ExpectOptionalString(val, "HGET")
-	}
-
-	/// Executes `HDEL <key> <fields...>` and returns the number of fields removed.
-
-	pub fun HDel(var self, key: String, fields: List[String]) -> I64 ! RedisError {
-		if fields.Len() == 0 {
-			return .Ok(0)
-		}
-		let cmd = Command.New("HDEL").Arg(key).Args(fields)
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "HDEL")
-	}
-
-	/// Executes `HGETALL <key>`, supporting both RESP2 flat arrays and RESP3 maps.
-
-	pub fun HGetAll(var self, key: String) -> Map[String, String] ! RedisError {
-		let val = try self.Do(["HGETALL", key])
-		ExpectStringMap(val, "HGETALL")
-	}
-
-	/// Executes `LPUSH <key> <values...>` and returns the new length of the list.
-
-	pub fun LPush(var self, key: String, values: List[String]) -> I64 ! RedisError {
-		if values.Len() == 0 {
-			return .Err(RedisError.InvalidArgument("LPUSH requires at least one value"))
-		}
-		let cmd = Command.New("LPUSH").Arg(key).Args(values)
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "LPUSH")
-	}
-
-	/// Executes `RPUSH <key> <values...>` and returns the new length of the list.
-
-	pub fun RPush(var self, key: String, values: List[String]) -> I64 ! RedisError {
-		if values.Len() == 0 {
-			return .Err(RedisError.InvalidArgument("RPUSH requires at least one value"))
-		}
-		let cmd = Command.New("RPUSH").Arg(key).Args(values)
-		let val = try self.Exec(cmd)
-		ExpectInt(val, "RPUSH")
-	}
-
-	/// Executes `LPOP <key>`, returning `.None` if the list is empty or missing.
-
-	pub fun LPop(var self, key: String) -> ?String ! RedisError {
-		let val = try self.Do(["LPOP", key])
-		ExpectOptionalString(val, "LPOP")
-	}
-
-	/// Executes `RPOP <key>`, returning `.None` if the list is empty or missing.
-
-	pub fun RPop(var self, key: String) -> ?String ! RedisError {
-		let val = try self.Do(["RPOP", key])
-		ExpectOptionalString(val, "RPOP")
-	}
-
-	/// Executes `LRANGE <key> <start> <stop>` and returns the slice of elements.
-
-	pub fun LRange(var self, key: String, start: I64, stop: I64) -> List[String] ! RedisError {
-		let val = try self.Do(["LRANGE", key, start.ToString(), stop.ToString()])
-		ExpectStringList(val, "LRANGE")
-	}
-
-	/// Executes `GETDEL <key>`, atomically returning and deleting the key's value.
-
-	pub fun GetDel(var self, key: String) -> ?String ! RedisError {
-		let val = try self.Do(["GETDEL", key])
-		ExpectOptionalString(val, "GETDEL")
-	}
-
-	/// Executes `MGET <keys...>` and returns one optional string per key.
-
-	pub fun MGet(var self, keys: List[String]) -> List[?String] ! RedisError {
-		if keys.Len() == 0 {
-			return .Ok([])
-		}
-		let cmd = Command.New("MGET").Args(keys)
-		let val = try self.Exec(cmd)
-		ExpectOptionalStringList(val, "MGET")
-	}
-
-	/// Executes `SET <key> <value> PX <millis>`.
-
-	pub fun SetPx(var self, key: String, value: String, millis: I64) -> Unit ! RedisError {
-		if millis <= 0 {
-			return .Err(RedisError.InvalidArgument("PX milliseconds must be positive"))
-		}
-		let val = try self.Do(["SET", key, value, "PX", millis.ToString()])
-		ExpectOk(val)
-	}
-
-	/// Executes `PEXPIRE <key> <millis>` and returns `true` if the timeout was set.
-
-	pub fun PExpire(var self, key: String, millis: I64) -> Bool ! RedisError {
-		let val = try self.Do(["PEXPIRE", key, millis.ToString()])
-		ExpectBool(val, "PEXPIRE")
-	}
-
-	/// Executes `PTTL <key>` and returns remaining milliseconds (`-1` no expire, `-2` missing).
-
-	pub fun PTtl(var self, key: String) -> I64 ! RedisError {
-		let val = try self.Do(["PTTL", key])
-		ExpectInt(val, "PTTL")
-	}
-
-	/// Executes `EVAL <script> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
-
-	pub fun Eval(var self, script: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
-		let cmd = Command.New("EVAL").Arg(script).ArgI64(keys.Len()).Args(keys).Args(args)
-		self.Exec(cmd)
-	}
-
-	/// Executes `EVALSHA <sha> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
-
-	pub fun EvalSha(var self, sha: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
-		let cmd = Command.New("EVALSHA").Arg(sha).ArgI64(keys.Len()).Args(keys).Args(args)
-		self.Exec(cmd)
-	}
-
-	/// Executes `SCRIPT LOAD <script>` and returns the script SHA-1 digest.
-
-	pub fun ScriptLoad(var self, script: String) -> String ! RedisError {
-		let val = try self.Do(["SCRIPT", "LOAD", script])
-		ExpectString(val, "SCRIPT LOAD")
-	}
-
-	/// Executes `PUBLISH <channel> <message>` and returns the number of clients that received it.
-
-	pub fun Publish(var self, channel: String, message: String) -> I64 ! RedisError {
-		let val = try self.Do(["PUBLISH", channel, message])
-		ExpectInt(val, "PUBLISH")
+	/// Executes a `Command` built with the fluent `Command` builder.
+	pub fun Exec(var self, cmd: Command) -> ^Value ! RedisError {
+		self.Do(cmd.args)
 	}
 }
 
@@ -1053,131 +327,8 @@ def Client: Close {
 			self.healthy = false
 			self.transport.Close()
 			self.decoder.Clear()
+			self.pipeSegStart.Clear()
+			self.pipeSegEnd.Clear()
 		}
-	}
-}
-
-// --- Reply Extraction Helpers ---
-
-fun ExpectOk(val: ^Value) -> Unit ! RedisError {
-	match val.AsString() {
-		.Some(s) => {
-			if s == "OK" {
-				return .Ok(.())
-			}
-			.Err(RedisError.TypeMismatch("expected OK reply, got: " + s))
-		}
-		.None => .Err(RedisError.TypeMismatch("expected OK string reply, got " + val.TypeName()))
-	}
-}
-
-fun ExpectString(val: ^Value, cmd: String) -> String ! RedisError {
-	match val.AsString() {
-		.Some(s) => .Ok(s)
-		.None => .Err(RedisError.TypeMismatch(cmd + ": expected string reply, got " + val.TypeName()))
-	}
-}
-
-fun ExpectOptionalString(val: ^Value, cmd: String) -> ?String ! RedisError {
-	if val.IsNull() {
-		return .Ok(.None)
-	}
-	match val.AsString() {
-		.Some(s) => .Ok(.Some(s))
-		.None => .Err(RedisError.TypeMismatch(cmd + ": expected string or null reply, got " + val.TypeName()))
-	}
-}
-
-fun ExpectInt(val: ^Value, cmd: String) -> I64 ! RedisError {
-	match val.AsInt() {
-		.Some(n) => .Ok(n)
-		.None => .Err(RedisError.TypeMismatch(cmd + ": expected integer reply, got " + val.TypeName()))
-	}
-}
-
-fun ExpectBool(val: ^Value, cmd: String) -> Bool ! RedisError {
-	match val.AsBool() {
-		.Some(b) => .Ok(b)
-		.None => .Err(RedisError.TypeMismatch(cmd + ": expected boolean/integer reply, got " + val.TypeName()))
-	}
-}
-
-fun ExpectStringList(val: ^Value, cmd: String) -> List[String] ! RedisError {
-	let items = match val.AsArray() {
-		.Some(arr) => arr
-		.None => return .Err(RedisError.TypeMismatch(cmd + ": expected array reply, got " + val.TypeName()))
-	}
-	let out: List[String] = []
-	var i = 0
-	for i < items.Len() {
-		match items[i].AsString() {
-			.Some(s) => out.Push(s)
-			.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string element, got " + items[i].TypeName()))
-		}
-		i += 1
-	}
-	.Ok(out)
-}
-
-fun ExpectOptionalStringList(val: ^Value, cmd: String) -> List[?String] ! RedisError {
-	let items = match val.AsArray() {
-		.Some(arr) => arr
-		.None => return .Err(RedisError.TypeMismatch(cmd + ": expected array reply, got " + val.TypeName()))
-	}
-	let out: List[?String] = []
-	var i = 0
-	for i < items.Len() {
-		if items[i].IsNull() {
-			out.Push(.None)
-		} else {
-			match items[i].AsString() {
-				.Some(s) => out.Push(.Some(s))
-				.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string or null element, got " + items[i].TypeName()))
-			}
-		}
-		i += 1
-	}
-	.Ok(out)
-}
-
-fun ExpectStringMap(val: ^Value, cmd: String) -> Map[String, String] ! RedisError {
-	let out: Map[String, String] = [:]
-	match *val {
-		.Map(entries) => {
-			var i = 0
-			for i < entries.Len() {
-				let k = match entries[i].key.AsString() {
-					.Some(s) => s
-					.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string map key, got " + entries[i].key.TypeName()))
-				}
-				let v = match entries[i].value.AsString() {
-					.Some(s) => s
-					.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string map value, got " + entries[i].value.TypeName()))
-				}
-				out.Set(k, v)
-				i += 1
-			}
-			.Ok(out)
-		}
-		.Array(items) => {
-			if items.Len() % 2 != 0 {
-				return .Err(RedisError.Protocol(cmd + ": HGETALL array has odd length"))
-			}
-			var i = 0
-			for i < items.Len() {
-				let k = match items[i].AsString() {
-					.Some(s) => s
-					.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string field name, got " + items[i].TypeName()))
-				}
-				let v = match items[i + 1].AsString() {
-					.Some(s) => s
-					.None => return .Err(RedisError.TypeMismatch(cmd + ": expected string field value, got " + items[i + 1].TypeName()))
-				}
-				out.Set(k, v)
-				i += 2
-			}
-			.Ok(out)
-		}
-		_ => .Err(RedisError.TypeMismatch(cmd + ": expected map or array reply, got " + val.TypeName()))
 	}
 }

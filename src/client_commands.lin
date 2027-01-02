@@ -1,0 +1,392 @@
+//! High-level session handshake and Redis command wrappers on `Client`.
+
+@file:When(BuildTarget.HAS_NET)
+
+def Client {
+	// --- Session & Handshake Helpers ---
+
+	/// Authenticates using a legacy password (`AUTH <password>`).
+	pub fun Auth(var self, password: String) -> Unit ! RedisError {
+		let val = try self.Do2("AUTH", password)
+		ExpectOk(val)
+	}
+
+	/// Authenticates using an ACL username and password (`AUTH <username> <password>`).
+	pub fun AuthUser(var self, username: String, password: String) -> Unit ! RedisError {
+		let val = try self.Do3("AUTH", username, password)
+		ExpectOk(val)
+	}
+
+	/// Negotiates RESP protocol version `protoVer` (`2` or `3`) via `HELLO <protoVer>`.
+	pub fun Hello(var self, protoVer: I64) -> ^Value ! RedisError {
+		if protoVer != 2 && protoVer != 3 {
+			return .Err(CodecInvalidArgErr("HELLO protocol version must be 2 or 3"))
+		}
+		let val = try self.Do2("HELLO", protoVer.ToString())
+		self.protocol = protoVer
+		.Ok(val)
+	}
+
+	/// Negotiates RESP protocol version and authenticates in one round-trip (`HELLO <ver> AUTH <user> <pass>`).
+	pub fun HelloAuth(var self, protoVer: I64, username: String, password: String) -> ^Value ! RedisError {
+		if protoVer != 2 && protoVer != 3 {
+			return .Err(CodecInvalidArgErr("HELLO protocol version must be 2 or 3"))
+		}
+		let val = try self.Do(["HELLO", protoVer.ToString(), "AUTH", username, password])
+		self.protocol = protoVer
+		.Ok(val)
+	}
+
+	/// Selects logical database `db` (`SELECT <db>`).
+	pub fun Select(var self, db: I64) -> Unit ! RedisError {
+		if db < 0 {
+			return .Err(CodecInvalidArgErr("database index must be non-negative"))
+		}
+		let val = try self.Do2("SELECT", db.ToString())
+		ExpectOk(val)
+	}
+
+	// --- Common Redis Command Wrappers ---
+
+	/// Sends `PING` and returns the server reply (typically `"PONG"`).
+	pub fun Ping(var self) -> String ! RedisError {
+		try self.SendSlice(b"*1\r\n$4\r\nPING\r\n")
+		if self.decoder.Buffered() == 0 {
+			try self.FillReadBuffer()
+		}
+		if self.decoder.TryConsumePong() {
+			return .Ok("PONG")
+		}
+		let val = try self.ReadCheckedReply()
+		ExpectString(val, "PING")
+	}
+
+	/// Sends `PING <msg>` and returns the echoed message.
+	pub fun PingMsg(var self, msg: String) -> String ! RedisError {
+		let val = try self.Do2("PING", msg)
+		ExpectString(val, "PING")
+	}
+
+	/// Executes `GET <key>`, returning `.None` when the key does not exist.
+	pub fun Get(var self, key: String) -> ?String ! RedisError {
+		let val = try self.Do2("GET", key)
+		ExpectOptionalString(val, "GET")
+	}
+
+	/// Executes `GET <key>` and writes the value bytes directly into caller-provided `dst`
+	/// (`0 B/op`, `0 allocs/op` once `dst` has sufficient capacity). Returns `false` when absent.
+	pub fun GetInto(var self, key: String, dst: List[U8]) -> Bool ! RedisError {
+		let wb = self.writeBuf
+		wb.Clear()
+		let kb = key.Bytes()
+		wb.Reserve(24 + kb.Len())
+		wb.AppendSlice(b"*2\r\n$3\r\nGET\r\n$")
+		AppendNonNegI64Bytes(wb, kb.Len())
+		wb.Push(b'\r')
+		wb.Push(b'\n')
+		if kb.Len() > 0 {
+			wb.AppendSlice(kb)
+		}
+		wb.Push(b'\r')
+		wb.Push(b'\n')
+		let sendRes = self.SendSlice(wb.AsSlice())
+		self.MaybeShrinkWriteBuf()
+		try sendRes
+		self.ReadReplyInto(dst)
+	}
+
+	/// Executes `SET <key> <value>` using reusable write buffer and zero-copy vectored I/O on large payloads.
+	pub fun Set(var self, key: String, value: String) -> Unit ! RedisError {
+		if value.Len() >= 256 {
+			let wb = self.writeBuf
+			wb.Clear()
+			let kb = key.Bytes()
+			wb.Reserve(36 + kb.Len())
+			wb.AppendSlice(b"*3\r\n$3\r\nSET\r\n$")
+			AppendNonNegI64Bytes(wb, kb.Len())
+			wb.Push(b'\r')
+			wb.Push(b'\n')
+			if kb.Len() > 0 {
+				wb.AppendSlice(kb)
+			}
+			wb.AppendSlice(b"\r\n$")
+			AppendNonNegI64Bytes(wb, value.Len())
+			wb.Push(b'\r')
+			wb.Push(b'\n')
+			let crlf: Array[U8, 2] = [b'\r', b'\n']
+			let bufs: Array[Slice[U8], 3] = [wb.AsSlice(), value.Bytes(), crlf.AsSlice()]
+			let sendRes = self.SendVectored(bufs[0..3])
+			self.MaybeShrinkWriteBuf()
+			try sendRes
+			let val = try self.ReadCheckedReply()
+			return ExpectOk(val)
+		}
+		let val = try self.Do3("SET", key, value)
+		ExpectOk(val)
+	}
+
+	/// Executes `SET <key> <value> EX <seconds>`.
+	pub fun SetEx(var self, key: String, value: String, seconds: I64) -> Unit ! RedisError {
+		if seconds <= 0 {
+			return .Err(CodecInvalidArgErr("EX seconds must be positive"))
+		}
+		let val = try self.Do(["SET", key, value, "EX", seconds.ToString()])
+		ExpectOk(val)
+	}
+
+	/// Executes `SET <key> <value> [EX|PX|KEEPTTL] [NX|XX]`.
+	///
+	/// Returns `true` if the key was set, or `false` if a condition (`NX`/`XX`) was not satisfied.
+	pub fun SetWithOptions(var self, key: String, value: String, opts: SetOptions) -> Bool ! RedisError {
+		if opts.nx && opts.xx {
+			return .Err(CodecInvalidArgErr("SET options NX and XX are mutually exclusive"))
+		}
+		var ttlFlags = 0
+		if let .Some(_) = opts.ex {
+			ttlFlags += 1
+		}
+		if let .Some(_) = opts.px {
+			ttlFlags += 1
+		}
+		if opts.keepTtl {
+			ttlFlags += 1
+		}
+		if ttlFlags > 1 {
+			return .Err(CodecInvalidArgErr("SET TTL options EX, PX, and KEEPTTL are mutually exclusive"))
+		}
+		var cmd = Command.New("SET").Arg(key).Arg(value)
+		if let .Some(sec) = opts.ex {
+			if sec <= 0 {
+				return .Err(CodecInvalidArgErr("EX seconds must be positive"))
+			}
+			cmd = cmd.Arg("EX").ArgI64(sec)
+		} else if let .Some(ms) = opts.px {
+			if ms <= 0 {
+				return .Err(CodecInvalidArgErr("PX milliseconds must be positive"))
+			}
+			cmd = cmd.Arg("PX").ArgI64(ms)
+		} else if opts.keepTtl {
+			cmd = cmd.Arg("KEEPTTL")
+		}
+		if opts.nx {
+			cmd = cmd.Arg("NX")
+		} else if opts.xx {
+			cmd = cmd.Arg("XX")
+		}
+		let val = try self.Exec(cmd)
+		if val.IsNull() {
+			return .Ok(false)
+		}
+		try ExpectOk(val)
+		.Ok(true)
+	}
+
+	/// Executes `DEL <keys...>` and returns the number of keys removed.
+	pub fun Del(var self, keys: List[String]) -> I64 ! RedisError {
+		if keys.Len() == 0 {
+			return .Ok(0)
+		}
+		let cmd = Command.New("DEL").Args(keys)
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "DEL")
+	}
+
+	/// Executes `DEL <key>` and returns the number of keys removed (`0` or `1`).
+	pub fun DelKey(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do2("DEL", key)
+		ExpectInt(val, "DEL")
+	}
+
+	/// Executes `EXPIRE <key> <seconds>` and returns `true` if the timeout was set.
+	pub fun Expire(var self, key: String, seconds: I64) -> Bool ! RedisError {
+		let val = try self.Do3("EXPIRE", key, seconds.ToString())
+		ExpectBool(val, "EXPIRE")
+	}
+
+	/// Executes `TTL <key>` and returns remaining seconds (`-1` no expire, `-2` missing).
+	pub fun Ttl(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do2("TTL", key)
+		ExpectInt(val, "TTL")
+	}
+
+	/// Executes `EXISTS <keys...>` and returns the count of existing keys.
+	pub fun Exists(var self, keys: List[String]) -> I64 ! RedisError {
+		if keys.Len() == 0 {
+			return .Ok(0)
+		}
+		let cmd = Command.New("EXISTS").Args(keys)
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "EXISTS")
+	}
+
+	/// Executes `EXISTS <key>` and returns `true` if the key exists.
+	pub fun ExistsKey(var self, key: String) -> Bool ! RedisError {
+		let val = try self.Do2("EXISTS", key)
+		let n = try ExpectInt(val, "EXISTS")
+		.Ok(n > 0)
+	}
+
+	/// Executes `INCR <key>` and returns the incremented value.
+	pub fun Incr(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do2("INCR", key)
+		ExpectInt(val, "INCR")
+	}
+
+	/// Executes `INCRBY <key> <delta>` and returns the updated value.
+	pub fun IncrBy(var self, key: String, delta: I64) -> I64 ! RedisError {
+		let val = try self.Do3("INCRBY", key, delta.ToString())
+		ExpectInt(val, "INCRBY")
+	}
+
+	/// Executes `DECR <key>` and returns the decremented value.
+	pub fun Decr(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do2("DECR", key)
+		ExpectInt(val, "DECR")
+	}
+
+	/// Executes `DECRBY <key> <delta>` and returns the updated value.
+	pub fun DecrBy(var self, key: String, delta: I64) -> I64 ! RedisError {
+		let val = try self.Do3("DECRBY", key, delta.ToString())
+		ExpectInt(val, "DECRBY")
+	}
+
+	/// Executes `HSET <key> <field> <value>` and returns the number of new fields added.
+	pub fun HSet(var self, key: String, field: String, value: String) -> I64 ! RedisError {
+		let val = try self.Do4("HSET", key, field, value)
+		ExpectInt(val, "HSET")
+	}
+
+	/// Executes `HSET <key> <field1> <val1> ...` for all entries in `fields`.
+	pub fun HSetMany(var self, key: String, fields: Map[String, String]) -> I64 ! RedisError {
+		if fields.Len() == 0 {
+			return .Ok(0)
+		}
+		var cmd = Command.New("HSET").Arg(key)
+		for k, v in fields {
+			cmd = cmd.Arg(k).Arg(v)
+		}
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "HSET")
+	}
+
+	/// Executes `HGET <key> <field>`, returning `.None` if the key or field does not exist.
+	pub fun HGet(var self, key: String, field: String) -> ?String ! RedisError {
+		let val = try self.Do3("HGET", key, field)
+		ExpectOptionalString(val, "HGET")
+	}
+
+	/// Executes `HDEL <key> <fields...>` and returns the number of fields removed.
+	pub fun HDel(var self, key: String, fields: List[String]) -> I64 ! RedisError {
+		if fields.Len() == 0 {
+			return .Ok(0)
+		}
+		let cmd = Command.New("HDEL").Arg(key).Args(fields)
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "HDEL")
+	}
+
+	/// Executes `HGETALL <key>`, supporting both RESP2 flat arrays and RESP3 maps.
+	pub fun HGetAll(var self, key: String) -> Map[String, String] ! RedisError {
+		let val = try self.Do2("HGETALL", key)
+		ExpectStringMap(val, "HGETALL")
+	}
+
+	/// Executes `LPUSH <key> <values...>` and returns the new length of the list.
+	pub fun LPush(var self, key: String, values: List[String]) -> I64 ! RedisError {
+		if values.Len() == 0 {
+			return .Err(CodecInvalidArgErr("LPUSH requires at least one value"))
+		}
+		let cmd = Command.New("LPUSH").Arg(key).Args(values)
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "LPUSH")
+	}
+
+	/// Executes `RPUSH <key> <values...>` and returns the new length of the list.
+	pub fun RPush(var self, key: String, values: List[String]) -> I64 ! RedisError {
+		if values.Len() == 0 {
+			return .Err(CodecInvalidArgErr("RPUSH requires at least one value"))
+		}
+		let cmd = Command.New("RPUSH").Arg(key).Args(values)
+		let val = try self.Exec(cmd)
+		ExpectInt(val, "RPUSH")
+	}
+
+	/// Executes `LPOP <key>`, returning `.None` if the list is empty or missing.
+	pub fun LPop(var self, key: String) -> ?String ! RedisError {
+		let val = try self.Do2("LPOP", key)
+		ExpectOptionalString(val, "LPOP")
+	}
+
+	/// Executes `RPOP <key>`, returning `.None` if the list is empty or missing.
+	pub fun RPop(var self, key: String) -> ?String ! RedisError {
+		let val = try self.Do2("RPOP", key)
+		ExpectOptionalString(val, "RPOP")
+	}
+
+	/// Executes `LRANGE <key> <start> <stop>` and returns the slice of elements.
+	pub fun LRange(var self, key: String, start: I64, stop: I64) -> List[String] ! RedisError {
+		let val = try self.Do4("LRANGE", key, start.ToString(), stop.ToString())
+		ExpectStringList(val, "LRANGE")
+	}
+
+	/// Executes `GETDEL <key>`, atomically returning and deleting the key's value.
+	pub fun GetDel(var self, key: String) -> ?String ! RedisError {
+		let val = try self.Do2("GETDEL", key)
+		ExpectOptionalString(val, "GETDEL")
+	}
+
+	/// Executes `MGET <keys...>` and returns one optional string per key.
+	pub fun MGet(var self, keys: List[String]) -> List[?String] ! RedisError {
+		if keys.Len() == 0 {
+			return .Ok([])
+		}
+		let cmd = Command.New("MGET").Args(keys)
+		let val = try self.Exec(cmd)
+		ExpectOptionalStringList(val, "MGET")
+	}
+
+	/// Executes `SET <key> <value> PX <millis>`.
+	pub fun SetPx(var self, key: String, value: String, millis: I64) -> Unit ! RedisError {
+		if millis <= 0 {
+			return .Err(CodecInvalidArgErr("PX milliseconds must be positive"))
+		}
+		let val = try self.Do(["SET", key, value, "PX", millis.ToString()])
+		ExpectOk(val)
+	}
+
+	/// Executes `PEXPIRE <key> <millis>` and returns `true` if the timeout was set.
+	pub fun PExpire(var self, key: String, millis: I64) -> Bool ! RedisError {
+		let val = try self.Do3("PEXPIRE", key, millis.ToString())
+		ExpectBool(val, "PEXPIRE")
+	}
+
+	/// Executes `PTTL <key>` and returns remaining milliseconds (`-1` no expire, `-2` missing).
+	pub fun PTtl(var self, key: String) -> I64 ! RedisError {
+		let val = try self.Do2("PTTL", key)
+		ExpectInt(val, "PTTL")
+	}
+
+	/// Executes `EVAL <script> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
+	pub fun Eval(var self, script: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
+		let cmd = Command.New("EVAL").Arg(script).ArgI64(keys.Len()).Args(keys).Args(args)
+		self.Exec(cmd)
+	}
+
+	/// Executes `EVALSHA <sha> <numkeys> <keys...> <args...>` and returns the raw RESP reply.
+	pub fun EvalSha(var self, sha: String, keys: List[String], args: List[String]) -> ^Value ! RedisError {
+		let cmd = Command.New("EVALSHA").Arg(sha).ArgI64(keys.Len()).Args(keys).Args(args)
+		self.Exec(cmd)
+	}
+
+	/// Executes `SCRIPT LOAD <script>` and returns the script SHA-1 digest.
+	pub fun ScriptLoad(var self, script: String) -> String ! RedisError {
+		let val = try self.Do3("SCRIPT", "LOAD", script)
+		ExpectString(val, "SCRIPT LOAD")
+	}
+
+	/// Executes `PUBLISH <channel> <message>` and returns the number of clients that received it.
+	pub fun Publish(var self, channel: String, message: String) -> I64 ! RedisError {
+		let val = try self.Do3("PUBLISH", channel, message)
+		ExpectInt(val, "PUBLISH")
+	}
+}

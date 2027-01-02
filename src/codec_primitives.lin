@@ -1,0 +1,383 @@
+//! Low-level RESP2/RESP3 protocol limits, `@NoGC` SWAR line scanning,
+//! strict base-10 integer parsing, double formatting/parsing, and `@Cold` error builders.
+
+import core.bits
+import std.strings
+
+const DEFAULT_MAX_DEPTH: I64 = 128
+const MAX_BULK_LEN: I64 = 536870912 // 512 MiB Redis protocol limit
+const MAX_AGGREGATE_LEN: I64 = 1048576 // 1M elements per aggregate
+const MAX_LINE_LEN: I64 = 1048576 // 1 MiB max RESP header/simple line
+const DEFAULT_READ_CHUNK: I64 = 16384
+
+@Cold
+fun CodecProtoErr(msg: String) -> RedisError {
+	RedisError.Protocol(msg)
+}
+
+@Cold
+fun CodecProtoErrDetail(prefix: String, detail: String) -> RedisError {
+	RedisError.Protocol(prefix + detail)
+}
+
+@Cold
+fun CodecProtoErrI64(prefix: String, val: I64) -> RedisError {
+	RedisError.Protocol(prefix + val.ToString())
+}
+
+@Cold
+fun CodecInvalidArgErr(msg: String) -> RedisError {
+	RedisError.InvalidArgument(msg)
+}
+
+@Cold
+fun CodecIncompleteErr(msg: String) -> RedisError {
+	RedisError.Incomplete(msg)
+}
+
+@Cold
+fun CodecTypeMismatchErr(msg: String) -> RedisError {
+	RedisError.TypeMismatch(msg)
+}
+
+@Cold
+fun CodecIoErr(msg: String) -> RedisError {
+	RedisError.Io(msg)
+}
+
+@Cold
+fun CodecClosedErr(msg: String) -> RedisError {
+	RedisError.Closed(msg)
+}
+
+/// Formats an `F64` according to RESP3 double rules (`inf`, `-inf`, `nan`, or decimal).
+pub fun FormatRespDouble(v: F64) -> String {
+	if v != v {
+		return "nan"
+	}
+	if v - v != 0.0 {
+		if v > 0.0 {
+			return "inf"
+		}
+		return "-inf"
+	}
+	v.ToString()
+}
+
+/// Parses a RESP3 double token (supporting `inf`, `+inf`, `-inf`, `nan`, and decimal/scientific notation).
+pub fun ParseRespDouble(s: String) -> ?F64 {
+	if s.Len() == 0 {
+		return .None
+	}
+	let low = s.ToAsciiLower()
+	if low == "inf" || low == "+inf" {
+		let zero: F64 = 0.0
+		return .Some(1.0 / zero)
+	}
+	if low == "-inf" {
+		let zero: F64 = 0.0
+		return .Some(-1.0 / zero)
+	}
+	if low == "nan" || low == "+nan" || low == "-nan" {
+		let zero: F64 = 0.0
+		return .Some(zero / zero)
+	}
+	// Reject leading/trailing whitespace so protocol frames stay strict.
+	if s.ByteAt(0).IsAsciiSpace() || s.ByteAt(s.Len() - 1).IsAsciiSpace() {
+		return .None
+	}
+	F64.Parse(s)
+}
+
+fun IsValidBigNumber(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	var i = 0
+	let first = s.ByteAt(0)
+	if first == b'-' || first == b'+' {
+		i = 1
+	}
+	if i >= s.Len() {
+		return false
+	}
+	for i < s.Len() {
+		if !s.ByteAt(i).IsAsciiDigit() {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@NoGC
+	@Inline
+	fun SwCrOrLfMask(w: U64) -> U64 {
+		let xc = w ^ 0x0D0D0D0D0D0D0D0Du64
+		let xl = w ^ 0x0A0A0A0A0A0A0A0Au64
+		((xc - 0x0101010101010101u64 & ~xc) | (xl - 0x0101010101010101u64 & ~xl)) & 0x8080808080808080u64
+	}
+
+	@NoGC
+	@Inline
+	fun FindInSwarPair(i: I64, m0: U64, m1: U64) -> I64 {
+		if m0 != 0u64 {
+			return i + (bits.TrailingZeros64(m0) >> 3)
+		}
+		i + 8 + (bits.TrailingZeros64(m1) >> 3)
+	}
+
+	/// `@NoGC` 64-bit aligned SWAR scan finding the first `\r` or `\n` in `p[start..end]`.
+	/// Returns `end` if neither byte occurs.
+	@NoGC
+	@Inline
+	// SAFETY: Caller pins `p` and guarantees `0 <= start <= end <= len`; aligned `*U64` loads stay in `[start, end)`.
+	unsafe fun FindCrOrLfPtr(p: *U8, start: I64, end: I64) -> I64 {
+		unsafe {
+			var i = start
+			for i < end && (((p + i) as U64) & 7u64) != 0u64 {
+				let b = *(p + i)
+				if b == b'\r' || b == b'\n' {
+					return i
+				}
+				i += 1
+			}
+			let limit16 = end - 16
+			for i <= limit16 {
+				let m0 = SwCrOrLfMask(*((p + i) as *U64))
+				let m1 = SwCrOrLfMask(*((p + i + 8) as *U64))
+				if (m0 | m1) != 0u64 {
+					return FindInSwarPair(i, m0, m1)
+				}
+				i += 16
+			}
+			let limit8 = end - 8
+			for i <= limit8 {
+				let m = SwCrOrLfMask(*((p + i) as *U64))
+				if m != 0u64 {
+					return i + (bits.TrailingZeros64(m) >> 3)
+				}
+				i += 8
+			}
+			for i < end {
+				let b = *(p + i)
+				if b == b'\r' || b == b'\n' {
+					return i
+				}
+				i += 1
+			}
+			end
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	@Inline
+	// SAFETY: Caller pins `p` and guarantees `0 <= start <= end <= len`.
+	unsafe fun FindCrOrLfPtr(p: *U8, start: I64, end: I64) -> I64 {
+		unsafe {
+			var i = start
+			for i < end {
+				let b = *(p + i)
+				if b == b'\r' || b == b'\n' {
+					return i
+				}
+				i += 1
+			}
+			end
+		}
+	}
+}
+
+/// `@NoGC` hybrid scan finding the first `\r` or `\n` in `s[start..end]`.
+/// Checks short spans (`< 16` bytes) without GC pinning, then uses 64-bit aligned SWAR for longer lines.
+@NoGC
+fun FindCrOrLfSlice(s: Slice[U8], start: I64, end: I64) -> I64 {
+	if start < 0 || end <= start || end > s.Len() {
+		return end
+	}
+	var i = start
+	if end - i < 16 {
+		for i < end {
+			let b = s[i]
+			if b == b'\r' || b == b'\n' {
+				return i
+			}
+			i += 1
+		}
+		return end
+	}
+	// Check first 8 bytes directly so short RESP headers (`+OK\r\n`, `$12\r\n`) pay zero pin cost.
+	let fastEnd = i + 8
+	for i < fastEnd {
+		let b = s[i]
+		if b == b'\r' || b == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	fixed (s) {
+		// SAFETY: `0 <= start <= i <= end <= s.Len()` verified above while `s` is pinned.
+		unsafe {
+			FindCrOrLfPtr(s.AsPtr(), i, end)
+		}
+	}
+}
+
+/// Result of `@NoGC` single-pass strict base-10 signed `I64` line parser (`<int>\r\n`).
+/// `status`: `1` = parsed (`value`, `nextPos`), `0` = incomplete, `-1` = malformed.
+struct FastI64Line {
+	status: I64
+	value: I64
+	nextPos: I64
+}
+
+@NoGC
+@Inline
+fun CheckI64LineOverflow(s: Slice[U8], i: I64, total: I64, start: I64, neg: Bool, d: I64) -> FastI64Line {
+	if !neg {
+		if d > 7 {
+			return FastI64Line{ status: -1; value: 0; nextPos: start }
+		}
+		return FastI64Line{ status: 2; value: 0; nextPos: start }
+	}
+	if d > 8 {
+		return FastI64Line{ status: -1; value: 0; nextPos: start }
+	}
+	if d < 8 {
+		return FastI64Line{ status: 2; value: 0; nextPos: start }
+	}
+	if total - i >= 3 && s[i + 1] == b'\r' && s[i + 2] == b'\n' {
+		return FastI64Line{ status: 1; value: -9223372036854775807 - 1; nextPos: i + 3 }
+	}
+	if total - i == 1 || (total - i == 2 && s[i + 1] == b'\r') {
+		return FastI64Line{ status: 0; value: 0; nextPos: start }
+	}
+	FastI64Line{ status: -1; value: 0; nextPos: start }
+}
+
+@NoGC
+@Inline
+fun ParseStrictI64LineFast(s: Slice[U8], start: I64, total: I64) -> FastI64Line {
+	if start >= total {
+		return FastI64Line{ status: 0; value: 0; nextPos: start }
+	}
+	var i = start
+	var neg = false
+	if s[i] == b'-' {
+		neg = true
+		i += 1
+		if i >= total {
+			return FastI64Line{ status: 0; value: 0; nextPos: start }
+		}
+	}
+	let first = s[i]
+	if first == b'0' && !neg {
+		if total - i < 2 {
+			return FastI64Line{ status: 0; value: 0; nextPos: start }
+		}
+		if s[i + 1] != b'\r' {
+			return FastI64Line{ status: -1; value: 0; nextPos: start }
+		}
+		if total - i < 3 {
+			return FastI64Line{ status: 0; value: 0; nextPos: start }
+		}
+		if s[i + 2] == b'\n' {
+			return FastI64Line{ status: 1; value: 0; nextPos: i + 3 }
+		}
+		return FastI64Line{ status: -1; value: 0; nextPos: start }
+	}
+	if first < b'1' || first > b'9' {
+		return FastI64Line{ status: -1; value: 0; nextPos: start }
+	}
+	var acc: I64 = (first - b'0') as I64
+	i += 1
+	for i < total {
+		let b = s[i]
+		if b == b'\r' {
+			if total - i < 2 {
+				return FastI64Line{ status: 0; value: 0; nextPos: start }
+			}
+			if s[i + 1] == b'\n' {
+				return FastI64Line{ status: 1; value: if neg { -acc } else { acc }; nextPos: i + 2 }
+			}
+			return FastI64Line{ status: -1; value: 0; nextPos: start }
+		}
+		if b < b'0' || b > b'9' {
+			return FastI64Line{ status: -1; value: 0; nextPos: start }
+		}
+		let d = (b - b'0') as I64
+		if acc >= 922337203685477580 {
+			if acc > 922337203685477580 {
+				return FastI64Line{ status: -1; value: 0; nextPos: start }
+			}
+			let ov = CheckI64LineOverflow(s, i, total, start, neg, d)
+			if ov.status != 2 {
+				return ov
+			}
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	FastI64Line{ status: 0; value: 0; nextPos: start }
+}
+
+/// Safe cold-path strict base-10 signed `I64` parser over `data[start..end]`.
+@Cold
+fun ParseStrictI64SliceRange(data: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if start < 0 || end <= start || end > data.Len() {
+		return .None
+	}
+	var i = start
+	var neg = false
+	if data[i] == b'-' {
+		neg = true
+		i += 1
+	}
+	if i >= end {
+		return .None
+	}
+	let first = data[i]
+	if first < b'0' || first > b'9' {
+		return .None
+	}
+	if first == b'0' {
+		if neg || i + 1 != end {
+			return .None
+		}
+		return .Some(0)
+	}
+	var acc: I64 = 0
+	for i < end {
+		let b = data[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 {
+			return .None
+		}
+		if acc == 922337203685477580 {
+			if neg && d == 8 && i + 1 == end {
+				return .Some(-9223372036854775807 - 1)
+			}
+			if (neg && d > 8) || (!neg && d > 7) || (neg && d == 8) {
+				return .None
+			}
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	if neg {
+		return .Some(-acc)
+	}
+	.Some(acc)
+}
+
+fun HasCrOrLf(s: String) -> Bool {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	FindCrOrLfSlice(raw, 0, n) < n
+}

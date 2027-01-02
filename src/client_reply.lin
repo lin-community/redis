@@ -1,0 +1,136 @@
+//! Typed reply extraction helpers shared by `Client` and `RespSocketClient`.
+
+@file:When(BuildTarget.HAS_NET)
+
+@Cold
+fun ReplyTypeErr(cmd: String, expected: String, val: ^Value) -> RedisError {
+	RedisError.TypeMismatch(cmd + ": expected " + expected + ", got " + val.TypeName())
+}
+
+fun ExpectOk(val: ^Value) -> Unit ! RedisError {
+	match val.AsString() {
+		.Some(s) => {
+			if s == "OK" {
+				return .Ok(.())
+			}
+			.Err(CodecTypeMismatchErr("expected OK reply, got: " + s))
+		}
+		.None => .Err(CodecTypeMismatchErr("expected OK string reply, got " + val.TypeName()))
+	}
+}
+
+fun ExpectString(val: ^Value, cmd: String) -> String ! RedisError {
+	match val.AsString() {
+		.Some(s) => .Ok(s)
+		.None => .Err(ReplyTypeErr(cmd, "string reply", val))
+	}
+}
+
+fun ExpectOptionalString(val: ^Value, cmd: String) -> ?String ! RedisError {
+	if val.IsNull() {
+		return .Ok(.None)
+	}
+	match val.AsString() {
+		.Some(s) => .Ok(.Some(s))
+		.None => .Err(ReplyTypeErr(cmd, "string or null reply", val))
+	}
+}
+
+fun ExpectInt(val: ^Value, cmd: String) -> I64 ! RedisError {
+	match val.AsInt() {
+		.Some(n) => .Ok(n)
+		.None => .Err(ReplyTypeErr(cmd, "integer reply", val))
+	}
+}
+
+fun ExpectBool(val: ^Value, cmd: String) -> Bool ! RedisError {
+	match val.AsBool() {
+		.Some(b) => .Ok(b)
+		.None => .Err(ReplyTypeErr(cmd, "boolean/integer reply", val))
+	}
+}
+
+fun ExpectStringList(val: ^Value, cmd: String) -> List[String] ! RedisError {
+	let items = match val.AsArray() {
+		.Some(arr) => arr
+		.None => return .Err(ReplyTypeErr(cmd, "array reply", val))
+	}
+	let out: List[String] = List[String].WithCapacity(items.Len())
+	var i = 0
+	for i < items.Len() {
+		match items[i].AsString() {
+			.Some(s) => out.Push(s)
+			.None => return .Err(ReplyTypeErr(cmd, "string element", items[i]))
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ExpectOptionalStringList(val: ^Value, cmd: String) -> List[?String] ! RedisError {
+	let items = match val.AsArray() {
+		.Some(arr) => arr
+		.None => return .Err(ReplyTypeErr(cmd, "array reply", val))
+	}
+	let out: List[?String] = List[?String].WithCapacity(items.Len())
+	var i = 0
+	for i < items.Len() {
+		if items[i].IsNull() {
+			out.Push(.None)
+		} else {
+			match items[i].AsString() {
+				.Some(s) => out.Push(.Some(s))
+				.None => return .Err(ReplyTypeErr(cmd, "string or null element", items[i]))
+			}
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ExpectMapEntries(entries: List[MapEntry], cmd: String) -> Map[String, String] ! RedisError {
+	let out: Map[String, String] = [:]
+	var i = 0
+	for i < entries.Len() {
+		let k = match entries[i].key.AsString() {
+			.Some(s) => s
+			.None => return .Err(ReplyTypeErr(cmd, "string map key", entries[i].key))
+		}
+		let v = match entries[i].value.AsString() {
+			.Some(s) => s
+			.None => return .Err(ReplyTypeErr(cmd, "string map value", entries[i].value))
+		}
+		out.Set(k, v)
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ExpectFlatMapArray(items: List[^Value], cmd: String) -> Map[String, String] ! RedisError {
+	if items.Len() % 2 != 0 {
+		return .Err(CodecProtoErr(cmd + ": HGETALL array has odd length"))
+	}
+	let out: Map[String, String] = [:]
+	var i = 0
+	for i < items.Len() {
+		let k = match items[i].AsString() {
+			.Some(s) => s
+			.None => return .Err(ReplyTypeErr(cmd, "string field name", items[i]))
+		}
+		let v = match items[i + 1].AsString() {
+			.Some(s) => s
+			.None => return .Err(ReplyTypeErr(cmd, "string field value", items[i + 1]))
+		}
+		out.Set(k, v)
+		i += 2
+	}
+	.Ok(out)
+}
+
+fun ExpectStringMap(val: ^Value, cmd: String) -> Map[String, String] ! RedisError {
+	match *val {
+		.Map(entries) => ExpectMapEntries(entries, cmd)
+		.Array(items) => ExpectFlatMapArray(items, cmd)
+		_ => .Err(ReplyTypeErr(cmd, "map or array reply", val))
+	}
+}

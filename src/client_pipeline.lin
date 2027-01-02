@@ -1,0 +1,193 @@
+//! Pipelined batch command execution with zero-copy scatter-gather vectored I/O.
+
+@file:When(BuildTarget.HAS_NET)
+
+struct PipelinePlan {
+	totalBytes: I64
+	hasLargeArg: Bool
+	largeCount: I64
+}
+
+fun InspectPipeline(cmds: Slice[Command]) -> PipelinePlan ! RedisError {
+	var totalBytes: I64 = 0
+	var hasLargeArg = false
+	var largeCount: I64 = 0
+	var i: I64 = 0
+	for i < cmds.Len() {
+		let args = cmds[i].args
+		if args.Len() == 0 {
+			return .Err(CodecInvalidArgErr("pipeline contains empty command"))
+		}
+		var k: I64 = 0
+		for k < args.Len() {
+			if args[k].Len() >= PIPELINE_VECTORED_ARG_THRESHOLD {
+				hasLargeArg = true
+				largeCount += 1
+			}
+			k += 1
+		}
+		totalBytes += EstimateCommandWireLen(args)
+		i += 1
+	}
+	.Ok(PipelinePlan{
+		totalBytes: totalBytes
+		hasLargeArg: hasLargeArg
+		largeCount: largeCount
+	})
+}
+
+def Client {
+	fun EncodePipelineVectoredCmd(var self, ci: I64, args: List[String], curHdrStart: I64) -> I64 {
+		let hdr = self.writeBuf
+		let an = args.Len()
+		hdr.Push(b'*')
+		AppendNonNegI64Bytes(hdr, an)
+		hdr.Push(b'\r')
+		hdr.Push(b'\n')
+		var start = curHdrStart
+		var ai: I64 = 0
+		for ai < an {
+			let ab = args[ai].Bytes()
+			hdr.Push(b'$')
+			AppendNonNegI64Bytes(hdr, ab.Len())
+			hdr.Push(b'\r')
+			hdr.Push(b'\n')
+			if ab.Len() >= PIPELINE_VECTORED_ARG_THRESHOLD {
+				if hdr.Len() > start {
+					self.pipeSegStart.Push(start)
+					self.pipeSegEnd.Push(hdr.Len())
+				}
+				// Negative start encodes external argument coordinates: `cmdIdx = -start - 1`, `argIdx = end`.
+				self.pipeSegStart.Push(-ci - 1)
+				self.pipeSegEnd.Push(ai)
+				start = hdr.Len()
+				hdr.Push(b'\r')
+				hdr.Push(b'\n')
+			} else {
+				if ab.Len() > 0 {
+					hdr.AppendSlice(ab)
+				}
+				hdr.Push(b'\r')
+				hdr.Push(b'\n')
+			}
+			ai += 1
+		}
+		start
+	}
+
+	fun SendPipelineVectored(var self, cmds: Slice[Command], largeCount: I64) -> Unit ! RedisError {
+		let hdr = self.writeBuf
+		hdr.Clear()
+		self.pipeSegStart.Clear()
+		self.pipeSegEnd.Clear()
+		let segCap = largeCount * 2 + 2
+		self.pipeSegStart.Reserve(segCap)
+		self.pipeSegEnd.Reserve(segCap)
+
+		var curHdrStart: I64 = 0
+		var ci: I64 = 0
+		for ci < cmds.Len() {
+			curHdrStart = self.EncodePipelineVectoredCmd(ci, cmds[ci].args, curHdrStart)
+			ci += 1
+		}
+		if hdr.Len() > curHdrStart {
+			self.pipeSegStart.Push(curHdrStart)
+			self.pipeSegEnd.Push(hdr.Len())
+		}
+
+		let hdrSlice = hdr.AsSlice()
+		let segCount = self.pipeSegStart.Len()
+		if segCount <= 64 {
+			let empty: Slice[U8] = hdrSlice[0..0]
+			var stackBufs: Array[Slice[U8], 64] = [
+				empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+				empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+				empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+				empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+				empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
+				empty, empty, empty, empty,
+			]
+			var si: I64 = 0
+			for si < segCount {
+				let s = self.pipeSegStart[si]
+				if s >= 0 {
+					stackBufs[si] = hdrSlice[s..self.pipeSegEnd[si]]
+				} else {
+					stackBufs[si] = cmds[-s - 1].args[self.pipeSegEnd[si]].Bytes()
+				}
+				si += 1
+			}
+			let sendRes = self.SendVectored(stackBufs[0..segCount])
+			self.MaybeShrinkWriteBuf()
+			return sendRes
+		}
+
+		let vecBufs = List[Slice[U8]].WithCapacity(segCount)
+		var si: I64 = 0
+		for si < segCount {
+			let s = self.pipeSegStart[si]
+			if s >= 0 {
+				vecBufs.Push(hdrSlice[s..self.pipeSegEnd[si]])
+			} else {
+				vecBufs.Push(cmds[-s - 1].args[self.pipeSegEnd[si]].Bytes())
+			}
+			si += 1
+		}
+		let sendRes = self.SendVectored(vecBufs.AsSlice())
+		self.MaybeShrinkWriteBuf()
+		sendRes
+	}
+
+	fun SendPipelineCoalesced(var self, cmds: Slice[Command], totalBytes: I64) -> Unit ! RedisError {
+		self.writeBuf.Clear()
+		self.writeBuf.Reserve(totalBytes)
+		var j: I64 = 0
+		for j < cmds.Len() {
+			AppendCommandBytesUnreserved(self.writeBuf, cmds[j].args.AsSlice())
+			j += 1
+		}
+		let sendRes = self.SendSlice(self.writeBuf.AsSlice())
+		self.MaybeShrinkWriteBuf()
+		sendRes
+	}
+
+	/// Sends a batch of commands and reads one reply per command into caller-provided `dst`.
+	///
+	/// Uses `WriteAllVectored` scatter-gather when any command argument is `>= 512` bytes
+	/// (avoiding copying large values into a scratch buffer) and single-buffer coalesced write
+	/// otherwise. Individual server error replies are preserved inside `dst`.
+	pub fun PipelineInto(var self, cmds: Slice[Command], dst: List[^Value]) -> Unit ! RedisError {
+		if self.closed {
+			return .Err(CodecClosedErr("connection is closed"))
+		}
+		dst.Clear()
+		let cmdCount = cmds.Len()
+		if cmdCount == 0 {
+			return .Ok(.())
+		}
+		let plan = try InspectPipeline(cmds)
+		if plan.hasLargeArg {
+			try self.SendPipelineVectored(cmds, plan.largeCount)
+		} else {
+			try self.SendPipelineCoalesced(cmds, plan.totalBytes)
+		}
+		dst.Reserve(cmdCount)
+		var r: I64 = 0
+		for r < cmdCount {
+			let val = try self.ReadValue()
+			dst.Push(val)
+			r += 1
+		}
+		.Ok(.())
+	}
+
+	/// Sends a batch of commands in a single coalesced or vectored write and reads one reply per command in order.
+	///
+	/// Individual server error replies are returned inside the result list as `Value.SimpleError`
+	/// or `Value.BulkError` so callers can inspect per-command outcomes without aborting the pipeline.
+	pub fun Pipeline(var self, cmds: List[Command]) -> List[^Value] ! RedisError {
+		let replies: List[^Value] = List[^Value].WithCapacity(cmds.Len())
+		try self.PipelineInto(cmds.AsSlice(), replies)
+		.Ok(replies)
+	}
+}

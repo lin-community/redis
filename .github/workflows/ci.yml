@@ -50,9 +50,9 @@ jobs:
         run: lin fmt --check .
 
       - name: Static check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
-      - name: Pure-Lin boundary check
+      - name: Pure-Lin, module size, and SAFETY audit
         shell: bash
         run: |
           set -euo pipefail
@@ -60,10 +60,45 @@ jobs:
             echo "::error::pure package contains FFI/external dependencies"
             exit 1
           fi
+          python3 - <<'PY'
+          import glob, re, sys
+
+          failed = False
+          for path in sorted(glob.glob("src/*.lin")):
+              if path.endswith("_test.lin"):
+                  continue
+              with open(path, "rb") as f:
+                  raw = f.read()
+              if raw.startswith(b"\xef\xbb\xbf") or b"\r" in raw:
+                  print(f"::error::{path}: must be UTF-8 without BOM and LF-only")
+                  failed = True
+              lines = raw.decode("utf-8").splitlines()
+              if len(lines) > 600:
+                  print(f"::error::{path}: {len(lines)} lines exceeds 600L non-test limit")
+                  failed = True
+              for idx, line in enumerate(lines, 1):
+                  if re.search(r"//\s*(TODO|FIXME)", line):
+                      print(f"::error::{path}:{idx}: forbidden TODO/FIXME comment")
+                      failed = True
+                  if re.search(r"\bunsafe\b", line) and not line.lstrip().startswith("//"):
+                      window = lines[max(0, idx - 4) : idx - 1]
+                      if not any("// SAFETY:" in w for w in window):
+                          print(f"::error::{path}:{idx}: unsafe missing adjacent // SAFETY: comment")
+                          failed = True
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Optimized speed tests
+        run: lin test --no-cache --opt speed .
+
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race .
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan .
