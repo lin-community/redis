@@ -21,29 +21,36 @@ Pure-Lin RESP2/RESP3 Redis client library built on `std.net` and pure-Lin TLS 1.
 - **Pure-Lin Boundary**
   - No FFI, C bindings, or external processes: only the pure-Lin standard library and pure-Lin `lin-community/tls` dependency. Full offline test suite covering loopback TCP/IPv6, real TLS 1.3 handshakes with a self-signed Ed25519 CA, certificate/hostname rejection, and `--race` tests.
 
-## Recent Changes (`0.2.7`)
+## Recent Changes (`0.2.10`)
 
-- Replaced scalar-emulated `U8x16.EqMask` CRLF scanning with `@NoGC` 64-bit SWAR (`core.mem.ReadUnaligned[U64]`) and single-pass `@NoGC` integer line parsing across both `Decoder` and `RespSliceCursor`, plus zero-alloc in-place buffer compaction in `Decoder.MaybeCompact`.
-- Added zero-alloc reusable-buffer APIs: `EncodeCommandInto`, `AppendCommandBytes`, `EncodePipelineInto`, `Command.EncodeInto`, `Decoder.DecodeReplyInto`, `Client.ReadReplyInto`, `Client.GetInto`, and `Client.PipelineInto`.
-- Upgraded `Client.Do`, `Client.Set`, and `Client.Pipeline` / `PipelineInto` to reuse a per-client `writeBuf` and scatter-gather large (`>= 512 B`) pipelined payloads via `WriteAllVectored` (`writev`) without copying.
-- Reduced `Pool` lock contention & heap churn: lock-free `atomic.Bool` closed check, eliminated all 4 `box` allocations per checkout/release, and replaced 1 ms sleep polling with event-driven `Channel.RecvTimeoutMs`.
+- Added permanent golden regression, security, and fault-injection tests (`src/redis_s_fault_test.lin`) covering truncated/malformed RESP2 & RESP3 frames, `I64` overflow boundaries, nesting-depth and 512 MiB bulk allocation limits, `MOVED`/`ASK`/`CLUSTERDOWN`/`LOADING`/`READONLY`/`NOSCRIPT` server error propagation, live loopback mid-frame disconnect eviction & pool reconnect recovery, and concurrent `--race`/`--ubsan` stress.
+- Refreshed `smart-socket` dependency lock to `0.2.10` on Lin `0.22.0` GA and verified full CI gate coverage (`--include-tests`, `--opt speed`, `--race`, and `--ubsan`).
 
 ## Performance Benchmarks
 
-Measured on Apple M6 (`aarch64-macos`), Lin `0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`:
+Measured on `aarch64-macos`, Lin `0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`:
 
 | Benchmark | Median | Throughput | B/op | allocs/op | Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `BenchEncodeCommandSet1KB` | 548.3 ns | 1.80 GB/s | 1.3 KB | 2 | allocating `String` encoder |
-| `BenchEncodeCommandSet1KBInto` | **383.6 ns** | **2.58 GB/s** | **0 B** | **0** | **1.43×** faster, zero-alloc `EncodeInto` |
-| `BenchDecodeBulk1KB` | 456.2 ns | 2.11 GB/s | 1.0 KB | 2 | boxed `Value` decoder |
-| `BenchDecodeBulk1KBInto` | **201.7 ns** | **4.77 GB/s** | **0 B** | **0** | **2.26×** faster, zero-alloc `DecodeReplyInto` |
-| `BenchDecodeLongLine1KB` | **630.0 ns** | **1.52 GB/s** | **0 B** | **0** | `@NoGC` 64-bit SWAR `\r\n` scan |
-| `BenchRespClientProtocolDecode` | **552.8 ns** | **1.74 GB/s** | 1.0 KB | 2 | was `589.5 ns` (`1.63 GB/s`) in `0.2.6` |
-| `BenchDecodeArray32Bulk` | 6.8 us | 33.4 MB/s | 2.0 KB | 46 | 32-element mixed array |
-| `BenchClientGetInto1KB` | **39.2 us** | 24.9 MB/s | 2.8 KB | 12 | full loopback TCP round-trip |
-| `BenchClientPipeline16xSet1KB` | **114.8 us** | **136.1 MB/s** | 26.7 KB | 282 | `7.2 us/op` (`WriteAllVectored` scatter-gather) |
-| `BenchPoolWithClientPing` | **37.8 us** | - | 403 B | 13 | lock-reduced `Pool` loopback |
+| `BenchEncodeCommandSet1KB` | 450.8 ns | 2.19 GB/s | 1.3 KB | 2 | allocating `String` encoder |
+| `BenchEncodeCommandSet1KBInto` | **204.0 ns** | **4.84 GB/s** | **0 B** | **0** | **2.21×** faster, zero-alloc `EncodeInto` |
+| `BenchDecodeBulk1KB` | 422.3 ns | 2.28 GB/s | 1.0 KB | 2 | boxed `Value` decoder |
+| `BenchDecodeBulk1KBInto` | **185.3 ns** | **5.19 GB/s** | **0 B** | **0** | **2.28×** faster, zero-alloc `DecodeReplyInto` |
+| `BenchDecodeLongLine1KB` | **580.9 ns** | **1.65 GB/s** | **0 B** | **0** | `@NoGC` 64-bit SWAR `\r\n` scan |
+| `BenchRespClientProtocolDecode` | 1.4 us | 721.5 MB/s | 1.0 KB | 2 | `smart-socket` `ReadBuffer` decoder |
+| `BenchDecodeArray32Bulk` | 6.8 us | 33.3 MB/s | 2.0 KB | 46 | 32-element mixed array |
+| `BenchTransportPlainRoundTrip1KB` | 34.2 us | 57.2 MB/s | **0 B** | **0** | raw TCP loopback 1 KiB round-trip |
+| `BenchClientGetInto1KB` | 50.6 us | 19.3 MB/s | 2.4 KB | 10 | full loopback TCP round-trip |
+| `BenchClientPipeline16xSet1KB` | 129.4 us | 120.8 MB/s | 23.7 KB | 225 | `WriteAllVectored` scatter-gather |
+| `BenchPoolWithClientPing` | 52.2 us | - | 843 B | 16 | lock-reduced `Pool` loopback |
+
+## 60s Concurrent Stress & Fault-Injection Summary
+
+Measured on `aarch64-macos` (`Lin 0.22.0 --opt speed`) across `8` concurrent `spawn` workers (`6` pooled loopback pipeline + `GetInto` workers, `2` RESP3 codec + malformed-frame workers) for `62.2 s` (`62.50 s` wall):
+
+- **Throughput & volume**: `24,127,178` total ops (`387,921 ops/s`, `13.48 GiB` / `~221 MiB/s`), including `568,370` 10-command loopback pipelines (`5,683,700` commands, `p50 = 122 us`, `p95 = 603 us`), `568,370` `GetInto` reads, `11,854,696` RESP3 frames, and `8,200,828` `MOVED`/`ASK`/`NOSCRIPT`/`CLUSTERDOWN` error frames.
+- **Fault injection & recovery**: `6,019,962 / 6,019,962` truncated/malformed/overflow/bomb frames rejected cleanly; `225 / 225` forced mid-frame TCP disconnects evicted from `Pool` and transparently recovered (`231` total TCP connections, `0` unexpected errors).
+- **Memory & scope**: Peak RSS `37.47 MiB` (`0` page faults, `0` swaps). Note: this is a local `62.2 s` `aarch64-macos` stress run; a 24-hour `x86_64-linux` soak test has not been run.
 
 ## Installation
 
@@ -51,7 +58,7 @@ Add `lin-community/redis` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/redis" = "0.2.7"
+"lin-community/redis" = "0.2.10"
 ```
 
 Requires Lin `>=0.22.0`. Dependencies: `lin-community/tls >=0.5.0`, `lin-community/smart-socket ^0.2.3`.
@@ -152,10 +159,12 @@ pub fun ParseChunks() {
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

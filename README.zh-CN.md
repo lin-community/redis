@@ -21,29 +21,36 @@
 - **纯 Lin 边界**
   - 零 FFI、零 C 绑定、零外部进程，仅依赖纯 Lin 标准库与纯 Lin 包 `lin-community/tls`。离线测试套件覆盖回环 TCP/IPv6、自签 Ed25519 CA 的真实 TLS 1.3 握手、证书/主机名拒绝以及 `--race` 测试。
 
-## 近期变更（`0.2.7`）
+## 近期变更（`0.2.10`）
 
-- 将 `Decoder` 与 `RespSliceCursor` 中的 CRLF 扫描升级为 `@NoGC` 64 位 SWAR（`core.mem.ReadUnaligned[U64]`）与单遍 `@NoGC` 整数行解析，并实现 `Decoder.MaybeCompact` 原地零分配压缩。
-- 新增零分配缓冲复用 API：`EncodeCommandInto`、`AppendCommandBytes`、`EncodePipelineInto`、`Command.EncodeInto`、`Decoder.DecodeReplyInto`、`Client.ReadReplyInto`、`Client.GetInto` 与 `Client.PipelineInto`。
-- `Client.Do`、`Client.Set` 与 `Client.Pipeline` / `PipelineInto` 复用实例级 `writeBuf`，对含 `>= 512 B` 参数的管道批次采用 `WriteAllVectored`（`writev`）零拷贝聚集写入。
-- 降低 `Pool` 锁竞争与堆分配：无锁 `atomic.Bool` 关闭检查、消除借还路径上全部 4 次 `box` 分配，并以事件驱动 `Channel.RecvTimeoutMs` 替代 1 ms 轮询休眠。
+- 新增永久性回归、安全与故障注入测试套件（`src/redis_s_fault_test.lin`），覆盖截断/畸形 RESP2 与 RESP3 帧、`I64` 溢出边界、嵌套深度与 512 MiB 长度上限保护、`MOVED`/`ASK`/`CLUSTERDOWN`/`LOADING`/`READONLY`/`NOSCRIPT` 服务端错误传播、回环中途断连淘汰与连接池重连恢复，以及并发 `--race`/`--ubsan` 压测。
+- 在 Lin `0.22.0` 正式版上刷新 `smart-socket` 依赖锁至 `0.2.10`，并验证完整 CI 门禁（`--include-tests`、`--opt speed`、`--race` 与 `--ubsan`）。
 
 ## 性能基准
 
-测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`：
+测于 `aarch64-macos`、Lin `0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`：
 
 | 基准 | 中位数 | 吞吐 | B/op | allocs/op | 说明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `BenchEncodeCommandSet1KB` | 548.3 ns | 1.80 GB/s | 1.3 KB | 2 | 分配 `String` 编码 |
-| `BenchEncodeCommandSet1KBInto` | **383.6 ns** | **2.58 GB/s** | **0 B** | **0** | **1.43×** 提速，零分配 `EncodeInto` |
-| `BenchDecodeBulk1KB` | 456.2 ns | 2.11 GB/s | 1.0 KB | 2 | 装箱 `Value` 解码 |
-| `BenchDecodeBulk1KBInto` | **201.7 ns** | **4.77 GB/s** | **0 B** | **0** | **2.26×** 提速，零分配 `DecodeReplyInto` |
-| `BenchDecodeLongLine1KB` | **630.0 ns** | **1.52 GB/s** | **0 B** | **0** | `@NoGC` 64 位 SWAR `\r\n` 扫描 |
-| `BenchRespClientProtocolDecode` | **552.8 ns** | **1.74 GB/s** | 1.0 KB | 2 | `0.2.6` 基线为 `589.5 ns`（`1.63 GB/s`） |
-| `BenchDecodeArray32Bulk` | 6.8 us | 33.4 MB/s | 2.0 KB | 46 | 32 元素混合数组 |
-| `BenchClientGetInto1KB` | **39.2 us** | 24.9 MB/s | 2.8 KB | 12 | 回环 TCP 全往返 |
-| `BenchClientPipeline16xSet1KB` | **114.8 us** | **136.1 MB/s** | 26.7 KB | 282 | `7.2 us/op`（`WriteAllVectored` 聚集写） |
-| `BenchPoolWithClientPing` | **37.8 us** | - | 403 B | 13 | 低竞争 `Pool` 回环 |
+| `BenchEncodeCommandSet1KB` | 450.8 ns | 2.19 GB/s | 1.3 KB | 2 | 分配 `String` 编码 |
+| `BenchEncodeCommandSet1KBInto` | **204.0 ns** | **4.84 GB/s** | **0 B** | **0** | **2.21×** 提速，零分配 `EncodeInto` |
+| `BenchDecodeBulk1KB` | 422.3 ns | 2.28 GB/s | 1.0 KB | 2 | 装箱 `Value` 解码 |
+| `BenchDecodeBulk1KBInto` | **185.3 ns** | **5.19 GB/s** | **0 B** | **0** | **2.28×** 提速，零分配 `DecodeReplyInto` |
+| `BenchDecodeLongLine1KB` | **580.9 ns** | **1.65 GB/s** | **0 B** | **0** | `@NoGC` 64 位 SWAR `\r\n` 扫描 |
+| `BenchRespClientProtocolDecode` | 1.4 us | 721.5 MB/s | 1.0 KB | 2 | `smart-socket` `ReadBuffer` 解码 |
+| `BenchDecodeArray32Bulk` | 6.8 us | 33.3 MB/s | 2.0 KB | 46 | 32 元素混合数组 |
+| `BenchTransportPlainRoundTrip1KB` | 34.2 us | 57.2 MB/s | **0 B** | **0** | 明文 TCP 回环 1 KiB 往返 |
+| `BenchClientGetInto1KB` | 50.6 us | 19.3 MB/s | 2.4 KB | 10 | 回环 TCP 全往返 |
+| `BenchClientPipeline16xSet1KB` | 129.4 us | 120.8 MB/s | 23.7 KB | 225 | `WriteAllVectored` 聚集写 |
+| `BenchPoolWithClientPing` | 52.2 us | - | 843 B | 16 | 低竞争 `Pool` 回环 |
+
+## 60 秒并发压测与故障注入摘要
+
+测于 `aarch64-macos`（`Lin 0.22.0 --opt speed`），`8` 个并发 `spawn` 工作协程（`6` 个连接池回环管道与 `GetInto` 协程、`2` 个 RESP3 编解码与畸形帧压测协程）连续运行 `62.2 s`（墙钟 `62.50 s`）：
+
+- **吞吐与规模**：累计完成 `24,127,178` 次操作（`387,921 ops/s`，处理 `13.48 GiB` / `~221 MiB/s`），包含 `568,370` 个 10 命令回环管道批次（`5,683,700` 条命令，`p50 = 122 us`、`p95 = 603 us`）、`568,370` 次零分配 `GetInto`、`11,854,696` 帧 RESP3 编解码与 `8,200,828` 条 `MOVED`/`ASK`/`NOSCRIPT`/`CLUSTERDOWN` 错误帧。
+- **故障注入与恢复**：`6,019,962 / 6,019,962` 截断/畸形/溢出/超大分配炸弹帧全部准确拒收；`225 / 225` 次帧中途强制 TCP 断连均由连接池自动淘汰并透明重连恢复（全程仅建立 `231` 条 TCP 连接，`0` 次意外错误）。
+- **资源与范围说明**：峰值 RSS `37.47 MiB`（`0` 缺页中断、`0` swap）。注：本次为本地 `aarch64-macos` `62.2 s` 压测，未执行 `x86_64-linux` 24 小时浸泡测试。
 
 ## 安装
 
@@ -51,7 +58,7 @@
 
 ```toml
 [dependencies]
-"lin-community/redis" = "0.2.7"
+"lin-community/redis" = "0.2.10"
 ```
 
 要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`、`lin-community/smart-socket ^0.2.3`。
@@ -152,10 +159,12 @@ pub fun ParseChunks() {
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 许可证

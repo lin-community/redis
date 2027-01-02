@@ -1,0 +1,599 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import std.net
+import std.strings
+import std.testing
+
+fun ExpectProtocolErr(t: ^testing.Test, raw: String, label: String) {
+	match Decode(raw) {
+		.Ok(v) => t.Fail(label + ": expected protocol error, got " + v.TypeName())
+		.Err(e) => t.Assert(e.kind == .Protocol, label + ": expected .Protocol, got " + e.ToString())
+	}
+	var dec = Decoder.New()
+	dec.FeedString(raw)
+	match dec.DecodeNext() {
+		.Ok(opt) => {
+			if let .Some(v) = opt {
+				t.Fail(label + " (stream): expected protocol error, got " + v.TypeName())
+			} else {
+				t.Fail(label + " (stream): expected protocol error, got incomplete")
+			}
+		}
+		.Err(e) => t.Assert(e.kind == .Protocol, label + " (stream): expected .Protocol, got " + e.ToString())
+	}
+}
+
+fun ExpectIncompleteFrame(t: ^testing.Test, raw: String, label: String) {
+	match Decode(raw) {
+		.Ok(v) => t.Fail(label + ": expected incomplete error, got " + v.TypeName())
+		.Err(e) => t.Assert(e.kind == .Incomplete, label + ": expected .Incomplete, got " + e.ToString())
+	}
+	var dec = Decoder.New()
+	dec.FeedString(raw)
+	match dec.DecodeNext() {
+		.Ok(.None) => t.Equal(dec.Buffered(), raw.Len(), label + ": buffered bytes preserved")
+		.Ok(.Some(v)) => t.Fail(label + ": unexpectedly decoded " + v.TypeName())
+		.Err(e) => t.Fail(label + ": expected Ok(None), got " + e.ToString())
+	}
+}
+
+@Test
+fun TestFaultMalformedAndTruncatedResp2Resp3Frames(t: ^testing.Test) {
+	// 1. Truncated RESP2 & RESP3 frames must stay incomplete and preserve cursor.
+	let truncated = [
+		"+OK", "+OK\r", "-ERR boom\r", ":12345", ":12345\r", ":-9223372036854775808",
+		":-9223372036854775808\r", "$5\r\nhel", "$5\r\nhello", "$5\r\nhello\r", "!4\r\nERR",
+		"=7\r\ntxt:hi", "*2\r\n+OK\r\n", "%1\r\n$1\r\na\r\n", "~2\r\n:1\r\n",
+		">2\r\n$4\r\npush\r\n", "|1\r\n$1\r\nk\r\n", "_\r", "#t\r", ",3.14\r",
+		"(1234567890123456789012345\r",
+	]
+	for raw in truncated {
+		ExpectIncompleteFrame(t, raw, "trunc")
+	}
+
+	// 2. Malformed CRLF, bare LF, missing CRLF terminator after bulk payload.
+	let badCrlf = [
+		"+OK\n", "+OK\rX\n", "-ERR fail\n", ":42\n", ":42\rX", "$3\r\nabcXX", "$3\r\nabc\rX",
+		"$3\r\nabc\n\r", "!3\r\nERR\rX", "=7\r\ntxt:abc\rX",
+	]
+	for raw in badCrlf {
+		ExpectProtocolErr(t, raw, "badCrlf")
+	}
+
+	// 3. Negative lengths, leading zeros, plus signs, non-digits.
+	let badLengths = [
+		"$-2\r\n", "$-999\r\n", "*-2\r\n", "!-1\r\n", "!-5\r\n", "=-1\r\n", "=3\r\ntxt\r\n",
+		"~-1\r\n", ">-1\r\n", "%-1\r\n", "|-1\r\n", "$05\r\nhello\r\n", "$-0\r\n", ":01\r\n",
+		":-0\r\n", ":+1\r\n", ":12a\r\n", ":\r\n",
+	]
+	for raw in badLengths {
+		ExpectProtocolErr(t, raw, "badLen")
+	}
+
+	// 4. Integer overflow and exact I64 min/max boundaries.
+	let overflows = [
+		":9223372036854775808\r\n", ":-9223372036854775809\r\n", ":-92233720368547758080\r\n",
+		":99999999999999999999999\r\n", "$9223372036854775808\r\n", "*9223372036854775808\r\n",
+	]
+	for raw in overflows {
+		ExpectProtocolErr(t, raw, "intOverflow")
+	}
+	let maxInt = t.AssertOk(Decode(":9223372036854775807\r\n"))
+	t.Equal(maxInt.AsInt() ?? 0, 9223372036854775807)
+	let minInt = t.AssertOk(Decode(":-9223372036854775808\r\n"))
+	t.Equal(minInt.AsInt() ?? 0, -9223372036854775807 - 1)
+	let zeroInt = t.AssertOk(Decode(":0\r\n"))
+	t.Equal(zeroInt.AsInt() ?? -1, 0)
+
+	// 5. Unknown type prefixes & malformed RESP3 primitives.
+	let badPrefixAndResp3 = [
+		"@unknown\r\n",
+		"?unknown\r\n",
+		"0\r\n",
+		String.FromBytes([0u8, b'\r', b'\n']),
+		String.FromBytes([255u8, b'\r', b'\n']),
+		"_extra\r\n",
+		"#true\r\n",
+		"#x\r\n",
+		"#\r\n",
+		",notadouble\r\n",
+		", 1.5\r\n",
+		",\r\n",
+		"(12a34\r\n",
+		"(-\r\n",
+		"(\r\n",
+		"=8\r\ntxt!body\r\n",
+	]
+	for raw in badPrefixAndResp3 {
+		ExpectProtocolErr(t, raw, "badPrefixResp3")
+	}
+
+	// 6. Nesting depth and bulk/aggregate allocation limits.
+	var depthDec = Decoder.WithMaxDepth(4)
+	depthDec.FeedString("*1\r\n*1\r\n*1\r\n*1\r\n:7\r\n")
+	let okNested = t.AssertOk(depthDec.DecodeNext())
+	t.Assert(okNested.IsSome(), "depth=4 should succeed")
+
+	let tooDeepCases = [
+		"*1\r\n*1\r\n*1\r\n*1\r\n*1\r\n:7\r\n",
+		"~1\r\n~1\r\n~1\r\n~1\r\n~1\r\n:7\r\n",
+		">1\r\n>1\r\n>1\r\n>1\r\n>1\r\n:7\r\n",
+		"%1\r\n$1\r\nk\r\n%1\r\n$1\r\nk\r\n%1\r\n$1\r\nk\r\n%1\r\n$1\r\nk\r\n%1\r\n$1\r\nk\r\n:1\r\n",
+	]
+	for deep in tooDeepCases {
+		var d = Decoder.WithMaxDepth(4)
+		d.FeedString(deep)
+		match d.DecodeNext() {
+			.Ok(_) => t.Fail("expected maxDepth error")
+			.Err(e) => t.Assert(e.kind == .Protocol && e.message.Contains("depth"), e.ToString())
+		}
+	}
+
+	let overLimit = [
+		"$536870913\r\n", "!536870913\r\n", "=536870913\r\n", "*1048577\r\n", "~1048577\r\n",
+		">1048577\r\n", "%1048577\r\n", "|1048577\r\n",
+	]
+	for raw in overLimit {
+		ExpectProtocolErr(t, raw, "overLimit")
+	}
+
+	// 7. Exercise SWAR FindCrOrLfSlice across all alignment offsets (0..15) and MaybeCompact (>4096B).
+	for off in 0..16 {
+		let line = "a".Repeat(off + 41) + "\r\n"
+		let bytes = line.Bytes()
+		let found = FindCrOrLfSlice(bytes, off, bytes.Len())
+		t.Equal(found, off + 41, "SWAR CR offset")
+	}
+	var compDec = Decoder.New()
+	let big = "x".Repeat(5000)
+	compDec.FeedString("$" + big.Len().ToString() + "\r\n" + big + "\r\n+TAIL\r\n")
+	let dst = List[U8].WithCapacity(5000)
+	t.Assert(t.AssertOk(compDec.DecodeReplyInto(dst)) == .Some(true))
+	t.Equal(dst.Len(), 5000)
+	t.Assert(t.AssertOk(compDec.DecodeReplyInto(dst)) == .Some(true))
+	t.Equal(String.FromBytes(dst.AsSlice()), "TAIL")
+	t.Equal(compDec.Buffered(), 0)
+}
+
+@Test
+fun TestFaultClusterAndServerErrorPropagation(t: ^testing.Test) {
+	let cases: List[struct(String, String, Bool)] = [
+		.("MOVED", "MOVED 3999 127.0.0.1:6381", false),
+		.("ASK", "ASK 12182 127.0.0.1:6382", false),
+		.("CLUSTERDOWN", "CLUSTERDOWN Hash slot not served", false),
+		.("LOADING", "LOADING Redis is loading the dataset in memory", true),
+		.("READONLY", "READONLY You can't write against a read only replica.", true),
+		.("NOSCRIPT", "NOSCRIPT No matching script. Please use EVAL.", true),
+	]
+
+	// 1. Codec-level SimpleError, BulkError, Value.IntoError, and DecodeReplyInto cursor hygiene.
+	var streamDec = Decoder.New()
+	for tc in cases {
+		let wire = if tc.2 {
+			"!" + tc.1.Len().ToString() + "\r\n" + tc.1 + "\r\n"
+		} else {
+			"-" + tc.1 + "\r\n"
+		}
+		let v = t.AssertOk(Decode(wire))
+		t.Assert(v.IsError(), "must classify as error: " + tc.0)
+		let err = v.IntoError()
+		t.Assert(err.IsSome(), "IntoError must return Some: " + tc.0)
+		if let .Some(e) = err {
+			t.Assert(e.kind == .Server, "kind must be .Server")
+			t.Equal(e.code, tc.0, "exact error code")
+			t.Equal(e.message, tc.1, "exact error message")
+		}
+		streamDec.FeedString(wire)
+	}
+	streamDec.FeedString("+RECOVERED\r\n")
+	let dst = List[U8].WithCapacity(64)
+	for tc in cases {
+		match streamDec.DecodeReplyInto(dst) {
+			.Ok(_) => t.Fail("DecodeReplyInto must return Server error for " + tc.0)
+			.Err(e) => {
+				t.Assert(e.kind == .Server, "DecodeReplyInto .Server: " + tc.0)
+				t.Equal(e.code, tc.0)
+				t.Equal(e.message, tc.1)
+			}
+		}
+	}
+	t.Assert(t.AssertOk(streamDec.DecodeReplyInto(dst)) == .Some(true))
+	t.Equal(String.FromBytes(dst.AsSlice()), "RECOVERED")
+
+	// 2. Live loopback server propagation through Client.Do, Client.GetInto, Client.EvalSha, Pipeline, and Pool.
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req =>
+		let items = req.AsArray() ?? []
+		if items.Len() == 0 {
+			WriteRespValue(sess, box Value.SimpleError("ERR empty"), 3)
+			return
+		}
+		let cmd = (items[0].AsString() ?? "").ToAsciiUpper()
+		let arg1 = if items.Len() > 1 {
+			items[1].AsString() ?? ""
+		} else {
+			""
+		}
+		if cmd == "PING" {
+			WriteRespValue(sess, box Value.SimpleString("PONG"), 3)
+		} else if arg1 == "err:moved" {
+			WriteRespValue(sess, box Value.SimpleError("MOVED 3999 127.0.0.1:6381"), 3)
+		} else if arg1 == "err:ask" {
+			WriteRespValue(sess, box Value.SimpleError("ASK 12182 127.0.0.1:6382"), 3)
+		} else if arg1 == "err:clusterdown" {
+			WriteRespValue(sess, box Value.SimpleError("CLUSTERDOWN Hash slot not served"), 3)
+		} else if arg1 == "err:loading" {
+			WriteRespValue(sess, box Value.BulkError("LOADING Redis is loading the dataset in memory"), 3)
+		} else if arg1 == "err:readonly" {
+			WriteRespValue(sess, box Value.BulkError("READONLY You can't write against a read only replica."), 3)
+		} else if cmd == "EVALSHA" || arg1 == "err:noscript" {
+			WriteRespValue(sess, box Value.BulkError("NOSCRIPT No matching script. Please use EVAL."), 3)
+		} else {
+			WriteRespValue(sess, box Value.BulkString("ok:" + arg1), 3)
+		}
+	}
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = t.AssertOk(Client.Connect("127.0.0.1", port))
+	defer {
+		cli.Close()
+	}
+
+	let keyChecks: List[struct(String, String)] = [
+		.("err:moved", "MOVED"),
+		.("err:ask", "ASK"),
+		.("err:clusterdown", "CLUSTERDOWN"),
+		.("err:loading", "LOADING"),
+		.("err:readonly", "READONLY"),
+		.("err:noscript", "NOSCRIPT"),
+	]
+	for kc in keyChecks {
+		match cli.Get(kc.0) {
+			.Ok(_) => t.Fail("expected server error for " + kc.0)
+			.Err(e) => {
+				t.Assert(e.kind == .Server, "Client.Get .Server for " + kc.0)
+				t.Equal(e.code, kc.1)
+			}
+		}
+		t.Assert(cli.IsHealthy(), "client must stay healthy after " + kc.1)
+		match cli.GetInto(kc.0, dst) {
+			.Ok(_) => t.Fail("expected GetInto error for " + kc.0)
+			.Err(e) => {
+				t.Assert(e.kind == .Server, "GetInto .Server for " + kc.0)
+				t.Equal(e.code, kc.1)
+			}
+		}
+		t.Assert(cli.IsHealthy(), "client must stay healthy after GetInto " + kc.1)
+	}
+	match cli.EvalSha("deadbeef", [], []) {
+		.Ok(_) => t.Fail("expected NOSCRIPT from EvalSha")
+		.Err(e) => {
+			t.Assert(e.kind == .Server)
+			t.Equal(e.code, "NOSCRIPT")
+		}
+	}
+
+	// Pipeline preserves per-command MOVED/ASK/NOSCRIPT replies without aborting batch or closing socket.
+	let pipeCmds: List[Command] = [
+		Command.New("GET").Arg("err:moved"),
+		Command.New("GET").Arg("good-key"),
+		Command.New("GET").Arg("err:ask"),
+		Command.New("GET").Arg("err:noscript"),
+		Command.New("PING"),
+	]
+	let reps = t.AssertOk(cli.Pipeline(pipeCmds))
+	t.Equal(reps.Len(), 5)
+	t.Equal((reps[0].IntoError() ?? RedisError.Io("")).code, "MOVED")
+	t.Equal(reps[1].AsString() ?? "", "ok:good-key")
+	t.Equal((reps[2].IntoError() ?? RedisError.Io("")).code, "ASK")
+	t.Equal((reps[3].IntoError() ?? RedisError.Io("")).code, "NOSCRIPT")
+	t.Equal(reps[4].AsString() ?? "", "PONG")
+	t.Assert(cli.IsHealthy(), "client remains healthy after mixed-error pipeline")
+	t.Equal(t.AssertOk(cli.Ping()), "PONG")
+}
+
+fun HandleFaultRawConn(conn: net.TcpStream, connId: I64, kv: Mutex[Map[String, String]]) {
+	var tr = Transport.Plain(conn)
+	defer {
+		tr.Close()
+	}
+	var dec = Decoder.New()
+	for true {
+		let n = match dec.ReadMore[Transport](var tr, 4096) {
+			.Ok(got) => got
+			.Err(_) => return
+		}
+		if n == 0 {
+			return
+		}
+		for true {
+			let val = match dec.DecodeNext() {
+				.Ok(.Some(v)) => v
+				.Ok(.None) => break
+				.Err(_) => return
+			}
+			let args = ExtractCmdArgs(val)
+			if args.Len() == 0 {
+				return
+			}
+			let cmd = args[0].ToAsciiUpper()
+			if cmd == "PING" {
+				_ = tr.WriteAll(b"+PONG\r\n")
+			} else if cmd == "CONNID" {
+				_ = tr.WriteAll((":" + connId.ToString() + "\r\n").Bytes())
+			} else if cmd == "SET" && args.Len() >= 3 {
+				let k = args[1]
+				let v = args[2]
+				kv.With { m => (*m).Set(k, v) }
+				_ = tr.WriteAll(b"+OK\r\n")
+			} else if cmd == "GET" && args.Len() >= 2 {
+				let k = args[1]
+				let found = kv.With(m => (*m).Get(k))
+				match found {
+					.Some(v) => _ = tr.WriteAll(Encode(box Value.BulkString(v)).Bytes())
+					.None => _ = tr.WriteAll(b"$-1\r\n")
+				}
+			} else if cmd == "FAULT_MID_BULK" {
+				// Write truncated bulk frame and abruptly close TCP socket mid-frame.
+				_ = tr.WriteAll(b"$256\r\npartial_mid_frame_bytes")
+				return
+			} else if cmd == "FAULT_MID_PIPE" {
+				// Write half of a frame inside a pipelined batch then disconnect.
+				_ = tr.WriteAll(b"$64\r\ntruncated_pipe_reply")
+				return
+			} else {
+				_ = tr.WriteAll(b"-MOVED 42 127.0.0.1:6399\r\n")
+			}
+		}
+	}
+}
+
+@Test
+fun TestFaultLoopbackPipelineAndMidFrameDisconnectPoolRecovery(t: ^testing.Test) {
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stopFlag = box atomic.Bool.New(false)
+	let connSeq = box atomic.I64.New(0)
+	let kv = Mutex[Map[String, String]].New([:])
+
+	let srvTask = spawn {
+		var l = listener
+		for !(*stopFlag).Load() {
+			match l.Accept() {
+				.Ok(stream) => {
+					if (*stopFlag).Load() {
+						var s = stream
+						s.Close()
+						break
+					}
+					let cid = (*connSeq).FetchAdd(1) + 1
+					let kvRef = kv
+					_ = spawn { HandleFaultRawConn(stream, cid, kvRef) }
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+	}
+
+	var copts = Options.Default()
+	copts.host = "127.0.0.1"
+	copts.port = port
+	copts.readTimeoutMs = 3000
+	copts.writeTimeoutMs = 3000
+	var popts = PoolOptions.Default()
+	popts.client = copts
+	popts.maxOpen = 1
+	popts.waitTimeoutMs = 3000
+	let pool = t.AssertOk(Pool.Open(popts))
+
+	// 1. Multi-command pipeline roundtrip (mix of small + >=512B vectored args + MOVED error).
+	let bigVal = "payload-chunk-0123456789abcdef\r\n".Repeat(32)
+	let pipe1: List[Command] = [
+		Command.New("SET").Arg("k:big").Arg(bigVal),
+		Command.New("SET").Arg("k:small").Arg("v1"),
+		Command.New("GET").Arg("k:big"),
+		Command.New("GET").Arg("k:small"),
+		Command.New("REDIRECT_ME"),
+		Command.New("CONNID"),
+	]
+	let rep1 = t.AssertOk(pool.Pipeline(pipe1))
+	t.Equal(rep1.Len(), 6)
+	t.Equal(rep1[0].AsString() ?? "", "OK")
+	t.Equal(rep1[1].AsString() ?? "", "OK")
+	t.Equal(rep1[2].AsString() ?? "", bigVal)
+	t.Equal(rep1[3].AsString() ?? "", "v1")
+	t.Equal((rep1[4].IntoError() ?? RedisError.Io("")).code, "MOVED")
+	let cid1 = rep1[5].AsInt() ?? 0
+	t.Assert(cid1 >= 1, "first pooled connection id >= 1")
+
+	// 2. Forced mid-frame TCP disconnect -> unhealthy eviction -> transparent reconnect on next call.
+	match pool.Do(["FAULT_MID_BULK"]) {
+		.Ok(_) => t.Fail("expected error on mid-frame disconnect")
+		.Err(e) => t.Assert(e.kind == .Incomplete || e.kind == .Io, "expected Incomplete/Io, got " + e.ToString())
+	}
+	let stAfterDrop1 = pool.Stats()
+	t.Equal(stAfterDrop1.idle, 0, "unhealthy connection must be evicted from idle list")
+	t.Equal(stAfterDrop1.inUse, 0, "permit must be released on mid-frame failure")
+
+	let cid2Val = t.AssertOk(pool.Do(["CONNID"]))
+	let cid2 = cid2Val.AsInt() ?? 0
+	t.Assert(cid2 > cid1, "pool must dial fresh connection after eviction")
+	t.Equal(t.AssertOk(pool.Do(["GET", "k:small"])).AsString() ?? "", "v1")
+
+	// 3. Mid-pipeline forced disconnect -> eviction -> clean pipeline recovery.
+	let badPipe: List[Command] = [Command.New("PING"), Command.New("FAULT_MID_PIPE")]
+	match pool.Pipeline(badPipe) {
+		.Ok(_) => t.Fail("expected error on mid-pipeline disconnect")
+		.Err(e) => t.Assert(e.kind == .Incomplete || e.kind == .Io, "mid-pipe err: " + e.ToString())
+	}
+	t.Equal(pool.Stats().idle, 0, "unhealthy pipeline connection must be evicted")
+
+	let recPipe: List[Command] = [
+		Command.New("CONNID"), Command.New("GET").Arg("k:big"), Command.New("PING"),
+	]
+	let recReps = t.AssertOk(pool.Pipeline(recPipe))
+	t.Equal(recReps.Len(), 3)
+	t.Assert(recReps[0].AsInt() ?? 0 > cid2, "fresh connection dialed after mid-pipeline drop")
+	t.Equal(recReps[1].AsString() ?? "", bigVal)
+	t.Equal(recReps[2].AsString() ?? "", "PONG")
+
+	// 4. Direct Client.IsHealthy flips to false on mid-frame disconnect.
+	var direct = t.AssertOk(Client.ConnectWithOptions(copts))
+	t.Assert(direct.IsHealthy())
+	match direct.Do(["FAULT_MID_BULK"]) {
+		.Ok(_) => t.Fail("direct client must fail on mid-frame EOF")
+		.Err(_) => {}
+	}
+	t.Assert(!direct.IsHealthy(), "direct client must mark itself unhealthy after mid-frame EOF")
+	direct.Close()
+
+	pool.Close()
+	(*stopFlag).Store(true)
+	if let .Ok(wake) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var w = wake
+		w.Close()
+	}
+	srvTask.Join()
+}
+
+@Test
+fun TestFaultConcurrentRaceUbsanResp3CodecAndPoolStress(t: ^testing.Test) {
+	let stateMu = NewSmartMockRedisState()
+	let dropCounter = box atomic.I64.New(0)
+	var srv = RespSocketServer.New(DEFAULT_MAX_DEPTH) { sess, req =>
+		match req.AsArray() {
+			.Some(items) => {
+				if items.Len() >= 2 {
+					let cmd = (items[0].AsString() ?? "").ToAsciiUpper()
+					let key = items[1].AsString() ?? ""
+					if cmd == "GET" && key == "cluster:moved" {
+						WriteRespValue(sess, box Value.SimpleError("MOVED 777 127.0.0.1:6391"), 3)
+						return
+					}
+					if cmd == "GET" && key == "cluster:noscript" {
+						WriteRespValue(sess, box Value.BulkError("NOSCRIPT No matching script."), 3)
+						return
+					}
+				}
+			}
+			.None => {}
+		}
+		HandleSmartMockRedis(stateMu, sess, req)
+	}
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16)) as I64
+	defer {
+		srv.Shutdown()
+	}
+
+	var copts = Options.Default()
+	copts.host = "127.0.0.1"
+	copts.port = port
+	copts.readTimeoutMs = 5000
+	copts.writeTimeoutMs = 5000
+	var popts = PoolOptions.Default()
+	popts.client = copts
+	popts.maxOpen = 4
+	popts.waitTimeoutMs = 5000
+	let pool = t.AssertOk(Pool.Open(popts))
+	defer {
+		pool.Close()
+	}
+
+	let workers: List[Task[I64]] = []
+	for w in 0..8 {
+		let wid = w
+		let p = pool
+		let dc = dropCounter
+		workers.Push(spawn {
+			var ok: I64 = 0
+			var dec = Decoder.New()
+			let replyBuf = List[U8].WithCapacity(256)
+			for iter in 0..16 {
+				// A. Concurrent RESP3 encode/decode + SWAR CRLF + unsafe MaybeCompact stress.
+				let entries: List[MapEntry] = [
+					MapEntry{ key: box Value.BulkString("w"); value: box Value.Integer(wid) },
+					MapEntry{ key: box Value.BulkString("i"); value: box Value.Integer(iter) },
+					MapEntry{
+						key: box Value.BulkString("ok")
+						value: box Value.Boolean(iter % 2 == 0)
+					},
+					MapEntry{ key: box Value.BulkString("d"); value: box Value.Double(3.5) },
+					MapEntry{
+						key: box Value.BulkString("v")
+						value: box Value.VerbatimString{ encoding: "txt"; data: "hello-" + iter.ToString() }
+					},
+				]
+				let frame = box Value.Map(entries)
+				let wire = Encode(frame)
+				let pad = "p".Repeat(4100 + (wid * 13 + iter) % 31)
+				dec.FeedString("+" + pad + "\r\n")
+				dec.FeedString(wire)
+				let gotPad = match dec.DecodeReplyInto(replyBuf) {
+					.Ok(.Some(true)) => replyBuf.Len() == pad.Len()
+					_ => false
+				}
+				let gotMap = match dec.DecodeNext() {
+					.Ok(.Some(v)) => match v.AsMap() {
+						.Some(m) => m.Len() == 5
+						.None => false
+					}
+					_ => false
+				}
+				if !gotPad || !gotMap {
+					continue
+				}
+
+				// B. Concurrent pooled pipeline + MOVED/NOSCRIPT propagation + zero-alloc GetInto.
+				let k = "stress:w" + wid.ToString() + ":" + iter.ToString()
+				let v = if iter % 4 == 0 {
+					("r3_" + wid.ToString() + "_" + iter.ToString() + "\r\n").Repeat(32)
+				} else {
+					"val_" + wid.ToString() + "_" + iter.ToString()
+				}
+				let cmds: List[Command] = [
+					Command.New("SET").Arg(k).Arg(v),
+					Command.New("GET").Arg(k),
+					Command.New("GET").Arg("cluster:moved"),
+					Command.New("GET").Arg("cluster:noscript"),
+					Command.New("INCR").Arg("stress:total"),
+				]
+				let pipeOk = match p.Pipeline(cmds) {
+					.Ok(reps) => reps.Len() == 5 && reps[0].AsString() ?? "" == "OK" &&
+						reps[1].AsString() ?? "" == v &&
+						(reps[2].IntoError() ?? RedisError.Io("")).code == "MOVED" &&
+						(reps[3].IntoError() ?? RedisError.Io("")).code == "NOSCRIPT" &&
+						reps[4].AsInt() ?? 0 > 0
+					.Err(_) => false
+				}
+				let getIntoOk = match p.WithClient[Bool](c => {
+					let hit = try c.GetInto(k, replyBuf)
+					.Ok(hit && String.FromBytes(replyBuf.AsSlice()) == v)
+				}) {
+					.Ok(matched) => matched
+					.Err(_) => false
+				}
+				if pipeOk && getIntoOk {
+					ok += 1
+					_ = (*dc).FetchAdd(1)
+				}
+			}
+			ok
+		})
+	}
+
+	var totalOk: I64 = 0
+	for tk in workers {
+		totalOk += tk.Join()
+	}
+	t.Equal(totalOk, 128, "all 8x16 concurrent RESP3 codec + pool pipeline iterations must succeed")
+	t.Equal((*dropCounter).Load(), 128)
+	let finalTotal = t.AssertOk(pool.Do(["GET", "stress:total"]))
+	t.Equal(finalTotal.AsInt() ?? 0, 128)
+	let st = pool.Stats()
+	t.Equal(st.inUse, 0)
+	t.Assert(st.open <= st.maxOpen)
+}
